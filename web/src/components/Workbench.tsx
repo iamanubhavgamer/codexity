@@ -33,14 +33,17 @@ import {
 } from "@/components/AiAssistantPanel";
 import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
 import { FileExplorer } from "@/components/FileExplorer";
+import { JudgePanel } from "@/components/JudgePanel";
 import type { ProposedFileChange } from "@/lib/ai-response";
 import {
   RUN_LIMITS,
+  getCompilerId,
   getExecutionMode,
   type RunFilePayload,
   type RunResponse,
 } from "@/lib/compilers";
 import { buildHtmlPreview } from "@/lib/html-preview";
+import { runPyodideJudge } from "@/lib/judge-runner";
 import { runPythonInBrowser, stopPythonRunner } from "@/lib/pyodide-runner";
 import {
   DEFAULT_ACTIVE_FILE,
@@ -55,6 +58,13 @@ import {
   stopWebContainerProcess,
   syncFileToWebContainer,
 } from "@/lib/webcontainer";
+import {
+  loadTestCasesForFile,
+  saveTestCasesForFile,
+  type JudgeSummary,
+  type TestCase,
+  type TestCaseResult,
+} from "@/types/judge";
 import {
   detectLanguage,
   languageFromPath,
@@ -214,6 +224,15 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
   const [templatesMenuOpen, setTemplatesMenuOpen] = useState(false);
+  const [testCasesByFile, setTestCasesByFile] = useState<
+    Record<string, TestCase[]>
+  >({});
+  const [judgeSummaryByFile, setJudgeSummaryByFile] = useState<
+    Record<string, JudgeSummary>
+  >({});
+  const [isJudging, setIsJudging] = useState(false);
+  const [judgeProgress, setJudgeProgress] = useState<string | null>(null);
+  const [judgeError, setJudgeError] = useState<string | null>(null);
 
   const runningRef = useRef(false);
   const nextFixIdRef = useRef(1);
@@ -252,6 +271,176 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
 
   const activeFile = resolvedActivePath ? vfs[resolvedActivePath] : null;
   const activeMonacoLang = activeFile ? detectLanguage(activeFile.path) : null;
+  const activeTestCases = useMemo(
+    () => (resolvedActivePath ? (testCasesByFile[resolvedActivePath] ?? []) : []),
+    [resolvedActivePath, testCasesByFile]
+  );
+  const activeJudgeSummary = resolvedActivePath
+    ? (judgeSummaryByFile[resolvedActivePath] ?? null)
+    : null;
+
+  // Hydrate persisted test cases for the active file after mount (SSR-safe).
+  useEffect(() => {
+    if (!hydrated || !resolvedActivePath) return;
+    if (resolvedActivePath in testCasesByFile) return;
+
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const loaded = loadTestCasesForFile(resolvedActivePath);
+      setTestCasesByFile((prev) =>
+        resolvedActivePath in prev
+          ? prev
+          : { ...prev, [resolvedActivePath]: loaded }
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, resolvedActivePath, testCasesByFile]);
+
+  const handleTestCasesChange = useCallback(
+    (next: TestCase[]) => {
+      if (!resolvedActivePath) return;
+      setTestCasesByFile((prev) => ({ ...prev, [resolvedActivePath]: next }));
+      saveTestCasesForFile(resolvedActivePath, next);
+    },
+    [resolvedActivePath]
+  );
+
+  const handleRunAllTests = useCallback(async () => {
+    if (!activeFile || isJudging || activeTestCases.length === 0) return;
+    const monacoLang = detectLanguage(activeFile.path);
+    const usePyodide = monacoLang === "python" && pythonMode === "pyodide";
+
+    if (!usePyodide && !getCompilerId(monacoLang)) {
+      setJudgeError(
+        `Judge execution is not supported for "${activeFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell.`
+      );
+      return;
+    }
+
+    setIsJudging(true);
+    setJudgeError(null);
+    setJudgeProgress(
+      usePyodide ? `Running 0/${activeTestCases.length}…` : "Submitting to judge…"
+    );
+
+    try {
+      let summary: JudgeSummary;
+      if (usePyodide) {
+        summary = await runPyodideJudge({
+          code: activeFile.content,
+          entryPath: activeFile.path,
+          files: vfs,
+          tests: activeTestCases,
+          timeLimitSec: 2,
+          onProgress: (completed, total, currentName) => {
+            setJudgeProgress(
+              completed < total
+                ? `Test ${completed + 1}/${total}: ${currentName}`
+                : "Done"
+            );
+          },
+        });
+      } else {
+        const response = await fetch("/api/judge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            language: monacoLang,
+            code: activeFile.content,
+            tests: activeTestCases,
+            timeLimitSec: 5,
+          }),
+        });
+
+        const data = (await response.json()) as Partial<JudgeSummary> & {
+          error?: string;
+        };
+
+        if (!response.ok) {
+          setJudgeError(
+            typeof data.error === "string"
+              ? data.error
+              : `Judge request failed with HTTP ${response.status}.`
+          );
+          return;
+        }
+
+        summary = {
+          passed: typeof data.passed === "number" ? data.passed : 0,
+          total: typeof data.total === "number" ? data.total : activeTestCases.length,
+          overallVerdict:
+            typeof data.overallVerdict === "string" ? data.overallVerdict : "ERR",
+          maxTimeSec: typeof data.maxTimeSec === "number" ? data.maxTimeSec : 0,
+          results: Array.isArray(data.results) ? data.results : [],
+          runtime: "cloud",
+        };
+      }
+
+      setJudgeSummaryByFile((prev) => ({
+        ...prev,
+        [activeFile.path]: summary,
+      }));
+      if (summary.passed === summary.total && summary.total > 0) {
+        setFixAttemptCount(0);
+        setLastRunWasVerification(false);
+      }
+    } catch {
+      setJudgeError("Unexpected error while running judge test suite.");
+    } finally {
+      setIsJudging(false);
+      setJudgeProgress(null);
+    }
+  }, [activeFile, isJudging, activeTestCases, pythonMode, vfs]);
+
+  const handleFixFailingTest = useCallback(
+    (tc: TestCase, result: TestCaseResult) => {
+      if (!activeFile) return;
+      if (fixAttemptCount >= MAX_FIX_ATTEMPTS) return;
+
+      const nextAttempt = fixAttemptCount + 1;
+      setFixAttemptCount(nextAttempt);
+      setAiOpen(true);
+
+      const diagnosticParts = [
+        `Test case "${tc.name}" failed with verdict ${result.verdict}.`,
+        `Input (stdin):\n${tc.input || "(empty)"}`,
+        `Expected output:\n${result.expectedOutput || "(empty)"}`,
+        `Actual output:\n${result.actualOutput || "(empty)"}`,
+      ];
+      if (result.error.trim()) {
+        diagnosticParts.push(`Error / stderr:\n${result.error.trim()}`);
+      }
+
+      setFixRequest({
+        id: nextFixIdRef.current++,
+        file: activeFile,
+        retryCount: nextAttempt,
+        errorContext: {
+          stderr: diagnosticParts.join("\n\n"),
+          stdout: result.actualOutput,
+          exitCode: result.verdict === "RE" || result.verdict === "CE" ? 1 : null,
+          status: result.verdict,
+        },
+      });
+    },
+    [activeFile, fixAttemptCount]
+  );
+
+  const judgeStatus: "idle" | "running" | "pass" | "fail" = isJudging
+    ? "running"
+    : !activeJudgeSummary || activeJudgeSummary.total === 0
+      ? "idle"
+      : activeJudgeSummary.passed === activeJudgeSummary.total
+        ? "pass"
+        : "fail";
+
+  const judgeRuntimeLabel =
+    activeMonacoLang === "python" && pythonMode === "pyodide"
+      ? "Browser · Pyodide (2s/case)"
+      : "Cloud · OnlineCompiler";
   const shouldRunAsWebContainerProject =
     hasPackageJson &&
     (!activeFile || isWebContainerProjectFile(activeFile.path));
@@ -1264,6 +1453,21 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             previewSourcePath={previewSourcePath}
             onRefreshPreview={handleRefreshPreview}
             errorActionSlot={fixErrorSlot ?? defaultFixErrorButton}
+            judgeStatus={judgeStatus}
+            judgeSlot={
+              <JudgePanel
+                activeFile={activeFile}
+                testCases={activeTestCases}
+                onTestCasesChange={handleTestCasesChange}
+                summary={activeJudgeSummary}
+                isJudging={isJudging}
+                judgeProgress={judgeProgress}
+                judgeError={judgeError}
+                runtimeLabel={judgeRuntimeLabel}
+                onRunAllTests={() => void handleRunAllTests()}
+                onFixFailingTest={handleFixFailingTest}
+              />
+            }
           />
         </main>
 

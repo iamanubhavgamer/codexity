@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Eye,
+  FlaskConical,
   Keyboard,
   Loader2,
   MemoryStick,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import type { RunResponse } from "@/lib/compilers";
 
-export type ConsoleTab = "output" | "input" | "preview";
+export type ConsoleTab = "output" | "input" | "preview" | "judge";
 
 interface ConsolePanelProps {
   open: boolean;
@@ -43,6 +44,9 @@ interface ConsolePanelProps {
   onRefreshPreview: () => void;
   /** Reserved slot for Sprint 2B's "Fix Error with AI" button. */
   errorActionSlot?: ReactNode;
+  /** Judge / Test Cases tab content (Sprint 3B). */
+  judgeSlot?: ReactNode;
+  judgeStatus?: "idle" | "running" | "pass" | "fail";
 }
 
 function formatTimeSeconds(time: number | null): string | null {
@@ -77,6 +81,8 @@ export function ConsolePanel({
   previewSourcePath,
   onRefreshPreview,
   errorActionSlot,
+  judgeSlot,
+  judgeStatus = "idle",
 }: ConsolePanelProps) {
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
   const streamEndRef = useRef<HTMLDivElement>(null);
@@ -192,6 +198,39 @@ export function ConsolePanel({
               <span
                 className="h-1.5 w-1.5 rounded-full bg-emerald-400"
                 aria-label="Live server URL active"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "judge"}
+            onClick={() => {
+              onTabChange("judge");
+              if (!open) onToggleOpen();
+            }}
+            className={`inline-flex h-full items-center gap-1.5 border-b-2 px-2.5 text-xs font-medium transition-colors ${
+              activeTab === "judge"
+                ? "border-blue-500 text-zinc-100"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <FlaskConical className="h-3.5 w-3.5" />
+            <span>Test Cases (Judge)</span>
+            {judgeStatus === "running" && (
+              <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+            )}
+            {judgeStatus === "pass" && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                aria-label="All tests passed"
+              />
+            )}
+            {judgeStatus === "fail" && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-rose-400"
+                aria-label="Some tests failed"
               />
             )}
           </button>
@@ -473,6 +512,8 @@ export function ConsolePanel({
               )}
             </div>
           )}
+
+          {activeTab === "judge" && judgeSlot}
         </div>
       )}
     </section>

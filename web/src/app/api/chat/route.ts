@@ -14,7 +14,7 @@ import {
 
 export const maxDuration = 60;
 
-export type ChatMode = "chat" | "architect" | "diagram";
+export type ChatMode = "chat" | "architect" | "diagram" | "generate-tests";
 
 const MAX_MESSAGES = 60;
 const MAX_TOTAL_CHARS = 120_000;
@@ -198,6 +198,26 @@ function buildSystemPrompt(
         "- Keep it concise and readable, highlighting key modules, entry points, and relationships.",
       ].join("\n")
     );
+  } else if (mode === "generate-tests") {
+    parts.push(
+      [
+        "MODE: Competitive Programming Edge-Case Generator.",
+        "Inspect the active file's input/output format and logic (plus any user problem statement).",
+        "Return 5 to 8 high-value test cases covering:",
+        "1. Basic / typical case",
+        "2. Minimum bounds / empty or smallest valid input",
+        "3. Zero and negative numbers (when applicable)",
+        "4. Duplicates or tied values (when applicable)",
+        "5. 64-bit integer overflow / large boundary case",
+        "Output STRICT JSON inside a single ```json fenced code block matching this exact schema:",
+        "```json",
+        "[",
+        '  { "name": "Basic", "input": "2 7\\n", "expectedOutput": "9\\n" }',
+        "]",
+        "```",
+        "Every item MUST have string keys `name`, `input`, and `expectedOutput`. Do NOT include comments or trailing commas inside the JSON block.",
+      ].join("\n")
+    );
   } else if (errorContext) {
     const details: string[] = [];
     if (errorContext.status) details.push(`Status: ${errorContext.status}`);
@@ -238,7 +258,9 @@ function buildSystemPrompt(
 }
 
 function parseMode(raw: unknown): ChatMode {
-  if (raw === "architect" || raw === "diagram") return raw;
+  if (raw === "architect" || raw === "diagram" || raw === "generate-tests") {
+    return raw;
+  }
   return "chat";
 }
 
