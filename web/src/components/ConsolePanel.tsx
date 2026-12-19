@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Loader2,
   MemoryStick,
   RefreshCw,
+  Square,
   Terminal,
   Trash2,
   XCircle,
@@ -26,6 +27,10 @@ interface ConsolePanelProps {
   activeTab: ConsoleTab;
   onTabChange: (tab: ConsoleTab) => void;
   isRunning: boolean;
+  isServerRunning?: boolean;
+  statusMessage?: string | null;
+  streamLog?: string;
+  onStop?: () => void;
   runResult: RunResponse | null;
   runError: string | null;
   runFilePath: string | null;
@@ -33,6 +38,7 @@ interface ConsolePanelProps {
   stdin: string;
   onStdinChange: (value: string) => void;
   previewSrcDoc: string | null;
+  previewUrl?: string | null;
   previewSourcePath: string | null;
   onRefreshPreview: () => void;
   /** Reserved slot for Sprint 2B's "Fix Error with AI" button. */
@@ -56,6 +62,10 @@ export function ConsolePanel({
   activeTab,
   onTabChange,
   isRunning,
+  isServerRunning = false,
+  statusMessage = null,
+  streamLog = "",
+  onStop,
   runResult,
   runError,
   runFilePath,
@@ -63,15 +73,27 @@ export function ConsolePanel({
   stdin,
   onStdinChange,
   previewSrcDoc,
+  previewUrl = null,
   previewSourcePath,
   onRefreshPreview,
   errorActionSlot,
 }: ConsolePanelProps) {
+  const [iframeReloadKey, setIframeReloadKey] = useState(0);
+  const streamEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open && activeTab === "output" && streamLog) {
+      streamEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [streamLog, open, activeTab]);
+
   const isSuccess = runResult !== null && runResult.exitCode === 0;
   const isFailure =
     runError !== null || (runResult !== null && runResult.exitCode !== 0);
   const formattedTime = runResult ? formatTimeSeconds(runResult.time) : null;
   const formattedMemory = runResult ? formatMemoryKb(runResult.memory) : null;
+  const hasOutputContent = Boolean(runResult || runError || streamLog);
+  const hasPreview = previewUrl !== null || previewSrcDoc !== null;
 
   return (
     <section
@@ -106,7 +128,13 @@ export function ConsolePanel({
             {isRunning && (
               <Loader2 className="h-3 w-3 animate-spin text-blue-400" />
             )}
-            {!isRunning && isSuccess && (
+            {!isRunning && isServerRunning && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                aria-label="Dev server running"
+              />
+            )}
+            {!isRunning && !isServerRunning && isSuccess && (
               <span
                 className="h-1.5 w-1.5 rounded-full bg-emerald-400"
                 aria-label="Last run succeeded"
@@ -160,11 +188,29 @@ export function ConsolePanel({
           >
             <Eye className="h-3.5 w-3.5" />
             <span>Live Preview</span>
+            {previewUrl && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                aria-label="Live server URL active"
+              />
+            )}
           </button>
         </div>
 
         <div className="flex items-center gap-1">
-          {open && activeTab === "output" && (runResult || runError) && (
+          {(isRunning || isServerRunning) && onStop && (
+            <button
+              type="button"
+              onClick={onStop}
+              title="Stop Execution"
+              aria-label="Stop running process"
+              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              Stop
+            </button>
+          )}
+          {open && activeTab === "output" && hasOutputContent && (
             <button
               type="button"
               onClick={onClearOutput}
@@ -186,12 +232,18 @@ export function ConsolePanel({
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           )}
-          {open && activeTab === "preview" && previewSourcePath && (
+          {open && activeTab === "preview" && hasPreview && (
             <button
               type="button"
-              onClick={onRefreshPreview}
+              onClick={() => {
+                if (previewUrl) {
+                  setIframeReloadKey((k) => k + 1);
+                } else {
+                  onRefreshPreview();
+                }
+              }}
               title="Refresh Preview"
-              aria-label="Refresh HTML preview"
+              aria-label="Refresh live preview"
               className="rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -218,15 +270,26 @@ export function ConsolePanel({
       {open && (
         <div className="min-h-0 flex-1 overflow-hidden">
           {activeTab === "output" && (
-            <div className="flex h-full flex-col overflow-y-auto px-3 py-2.5 font-mono text-xs">
-              {isRunning ? (
+            <div className="flex h-full flex-col gap-2 overflow-y-auto px-3 py-2.5 font-mono text-xs">
+              {(isRunning || statusMessage) && (
                 <div className="flex items-center gap-2 text-zinc-300">
-                  <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
-                  <span>
-                    Running{runFilePath ? ` ${runFilePath}` : ""}…
+                  {isRunning && (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-400" />
+                  )}
+                  <span className="truncate text-[11px] text-zinc-400">
+                    {statusMessage ??
+                      `Running${runFilePath ? ` ${runFilePath}` : ""}…`}
                   </span>
                 </div>
-              ) : runError ? (
+              )}
+
+              {streamLog && (
+                <pre className="whitespace-pre-wrap break-words rounded-md border border-zinc-800 bg-zinc-900/70 p-2.5 text-[11px] leading-relaxed text-zinc-200">
+                  {streamLog}
+                </pre>
+              )}
+
+              {runError && (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-300">
@@ -239,7 +302,9 @@ export function ConsolePanel({
                     {runError}
                   </pre>
                 </div>
-              ) : runResult ? (
+              )}
+
+              {!runError && runResult && (
                 <div className="space-y-2.5">
                   {/* Status + Metrics Bar */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -312,16 +377,28 @@ export function ConsolePanel({
                     </div>
                   )}
 
-                  {runResult.output.length === 0 &&
+                  {!streamLog &&
+                    runResult.output.length === 0 &&
                     runResult.error.length === 0 && (
                       <p className="text-zinc-500">(No output produced.)</p>
                     )}
                 </div>
-              ) : (
+              )}
+
+              {!isRunning && !statusMessage && !hasOutputContent && (
                 <div className="flex h-full items-center justify-center text-center text-zinc-500">
-                  Press <kbd className="mx-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">Run Code</kbd> or <kbd className="mx-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">Ctrl+Enter</kbd> to execute the active file.
+                  Press{" "}
+                  <kbd className="mx-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                    Run Code
+                  </kbd>{" "}
+                  or{" "}
+                  <kbd className="mx-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                    Ctrl+Enter
+                  </kbd>{" "}
+                  to execute the active file.
                 </div>
               )}
+              <div ref={streamEndRef} />
             </div>
           )}
 
@@ -329,7 +406,8 @@ export function ConsolePanel({
             <div className="flex h-full flex-col gap-1.5 p-3">
               <div className="flex items-center justify-between text-[11px] text-zinc-500">
                 <span>
-                  Standard input (<code className="text-zinc-400">stdin</code>) sent with{" "}
+                  Standard input (<code className="text-zinc-400">stdin</code>)
+                  sent to Pyodide or{" "}
                   <code className="text-zinc-400">/api/run</code> on execution.
                 </span>
                 <span className="font-mono text-zinc-600">
@@ -349,13 +427,31 @@ export function ConsolePanel({
 
           {activeTab === "preview" && (
             <div className="flex h-full flex-col bg-zinc-950">
-              {previewSrcDoc !== null ? (
+              {previewUrl !== null ? (
+                <>
+                  <div className="flex h-6 shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-900/60 px-3 text-[10px] text-zinc-400">
+                    <span className="truncate font-mono text-emerald-300">
+                      WebContainer live server: {previewUrl}
+                    </span>
+                    <span className="text-zinc-500">isolated origin</span>
+                  </div>
+                  <iframe
+                    key={`${previewUrl}-${iframeReloadKey}`}
+                    src={previewUrl}
+                    title="WebContainer Live Preview"
+                    allow="cross-origin-isolated"
+                    className="min-h-0 w-full flex-1 border-0 bg-white"
+                  />
+                </>
+              ) : previewSrcDoc !== null ? (
                 <>
                   <div className="flex h-6 shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-900/60 px-3 text-[10px] text-zinc-400">
                     <span className="truncate font-mono">
                       Sandboxed preview: {previewSourcePath ?? "index.html"}
                     </span>
-                    <span className="text-zinc-500">sandbox=&quot;allow-scripts&quot;</span>
+                    <span className="text-zinc-500">
+                      sandbox=&quot;allow-scripts&quot;
+                    </span>
                   </div>
                   <iframe
                     sandbox="allow-scripts"
@@ -366,7 +462,13 @@ export function ConsolePanel({
                 </>
               ) : (
                 <div className="flex h-full items-center justify-center px-4 text-center text-xs text-zinc-500">
-                  Open an <code className="mx-1 font-mono text-zinc-300">.html</code> file and press Run Code to render a live preview with sibling <code className="mx-1 font-mono text-zinc-300">.css</code> and <code className="mx-1 font-mono text-zinc-300">.js</code> files.
+                  Open an{" "}
+                  <code className="mx-1 font-mono text-zinc-300">.html</code>{" "}
+                  file for static preview, or load the{" "}
+                  <strong className="mx-1 font-medium text-zinc-300">
+                    React + Vite Starter
+                  </strong>{" "}
+                  and click Run Project to start a WebContainer server.
                 </div>
               )}
             </div>

@@ -239,22 +239,33 @@ export function useVfs(storageKey: string = VFS_STORAGE_KEY) {
     return { ok: true, path };
   }, []);
 
-  const resetVfs = useCallback(() => {
-    clearPendingSave();
-    const fresh = cloneStarterProject(Date.now());
-    skipNextSaveRef.current = true;
-    vfsRef.current = fresh;
-    setVfs(fresh);
+  const replaceVfs = useCallback(
+    (template: VfsMap) => {
+      clearPendingSave();
+      const now = Date.now();
+      const fresh: VfsMap = {};
+      for (const [key, file] of Object.entries(template)) {
+        fresh[key] = { ...file, updatedAt: now };
+      }
+      skipNextSaveRef.current = true;
+      vfsRef.current = fresh;
+      setVfs(fresh);
 
-    const result = saveVfs(fresh, storageKey);
-    if (result.ok) {
-      setSaveStatus("saved");
-      setSaveError(null);
-    } else {
-      setSaveStatus("error");
-      setSaveError("Not saved: browser storage unavailable or full");
-    }
-  }, [clearPendingSave, storageKey]);
+      const result = saveVfs(fresh, storageKey);
+      if (result.ok) {
+        setSaveStatus("saved");
+        setSaveError(null);
+      } else {
+        setSaveStatus("error");
+        setSaveError("Not saved: browser storage unavailable or full");
+      }
+    },
+    [clearPendingSave, storageKey]
+  );
+
+  const resetVfs = useCallback(() => {
+    replaceVfs(STARTER_PROJECT);
+  }, [replaceVfs]);
 
   return {
     vfs,
@@ -264,6 +275,7 @@ export function useVfs(storageKey: string = VFS_STORAGE_KEY) {
     createFile,
     updateFileContent,
     deleteFile,
+    replaceVfs,
     resetVfs,
   };
 }

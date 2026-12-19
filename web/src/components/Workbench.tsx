@@ -12,11 +12,16 @@ import {
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  Cloud,
   Code2,
+  Cpu,
+  Layers,
   Loader2,
   Play,
   RotateCcw,
   Sparkles,
+  Square,
   Wrench,
   X,
 } from "lucide-react";
@@ -34,9 +39,20 @@ import {
   type RunResponse,
 } from "@/lib/compilers";
 import { buildHtmlPreview } from "@/lib/html-preview";
-import { DEFAULT_ACTIVE_FILE, STARTER_PROJECT } from "@/lib/starter-project";
+import { runPythonInBrowser, stopPythonRunner } from "@/lib/pyodide-runner";
+import {
+  DEFAULT_ACTIVE_FILE,
+  STARTER_PROJECT,
+  WORKSPACE_TEMPLATES,
+  type WorkspaceTemplateId,
+} from "@/lib/starter-project";
 import { measureBytes } from "@/lib/vfs/storage";
 import { useVfs, type VfsMutationResult } from "@/lib/vfs/useVfs";
+import {
+  startWebContainerProject,
+  stopWebContainerProcess,
+  syncFileToWebContainer,
+} from "@/lib/webcontainer";
 import {
   detectLanguage,
   type VfsFile,
@@ -62,6 +78,8 @@ const DiffPreview = dynamic(() => import("@/components/DiffPreview"), {
   ),
 });
 
+type PythonRuntimeMode = "pyodide" | "cloud";
+
 interface PendingDiff {
   path: VfsPath;
   original: string;
@@ -80,9 +98,29 @@ const INITIAL_OPEN_TABS: VfsPath[] = Object.keys(STARTER_PROJECT).sort((a, b) =>
   a.localeCompare(b)
 );
 
+const WEBCONTAINER_PROJECT_EXTS = new Set([
+  "js",
+  "jsx",
+  "ts",
+  "tsx",
+  "mjs",
+  "cjs",
+  "json",
+  "css",
+  "html",
+  "htm",
+]);
+
 function getDirName(path: VfsPath): string {
   const index = path.lastIndexOf("/");
   return index === -1 ? "" : path.slice(0, index);
+}
+
+function isWebContainerProjectFile(path: VfsPath): boolean {
+  const dot = path.lastIndexOf(".");
+  if (dot === -1) return false;
+  const ext = path.slice(dot + 1).toLowerCase();
+  return WEBCONTAINER_PROJECT_EXTS.has(ext);
 }
 
 function collectHelperFiles(
@@ -124,6 +162,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     createFile,
     updateFileContent,
     deleteFile,
+    replaceVfs,
     resetVfs,
   } = useVfs();
 
@@ -134,11 +173,19 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const [consoleOpen, setConsoleOpen] = useState(true);
   const [consoleTab, setConsoleTab] = useState<ConsoleTab>("output");
   const [stdin, setStdin] = useState("");
+  const [pythonMode, setPythonMode] = useState<PythonRuntimeMode>("pyodide");
   const [isRunning, setIsRunning] = useState(false);
+  const [activeRuntime, setActiveRuntime] = useState<
+    "pyodide" | "webcontainer" | "cloud" | null
+  >(null);
+  const [isServerRunning, setIsServerRunning] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [streamLog, setStreamLog] = useState("");
   const [runResult, setRunResult] = useState<RunResponse | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [runFilePath, setRunFilePath] = useState<string | null>(null);
   const [previewSrcDoc, setPreviewSrcDoc] = useState<string | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewSourcePath, setPreviewSourcePath] = useState<VfsPath | null>(
     null
   );
@@ -147,12 +194,31 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const [fixAttemptCount, setFixAttemptCount] = useState(0);
   const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
+  const [templatesMenuOpen, setTemplatesMenuOpen] = useState(false);
 
   const runningRef = useRef(false);
   const nextFixIdRef = useRef(1);
+  const streamLogRef = useRef("");
+  const templateMenuRef = useRef<HTMLDivElement>(null);
 
-  // Derive visible tabs & active file strictly from existing VFS entries so
-  // deleted files or multi-tab removals never leave dangling tabs.
+  const hasPackageJson = Boolean(vfs["package.json"]);
+
+  // Close templates dropdown on outside click.
+  useEffect(() => {
+    if (!templatesMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        templateMenuRef.current &&
+        !templateMenuRef.current.contains(event.target as Node)
+      ) {
+        setTemplatesMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handleClickOutside);
+    return () => window.removeEventListener("mousedown", handleClickOutside);
+  }, [templatesMenuOpen]);
+
+  // Derive visible tabs & active file strictly from existing VFS entries.
   const validOpenTabs = useMemo(
     () => openTabs.filter((path) => path in vfs),
     [openTabs, vfs]
@@ -166,6 +232,51 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   }, [activePath, vfs, validOpenTabs]);
 
   const activeFile = resolvedActivePath ? vfs[resolvedActivePath] : null;
+  const activeMonacoLang = activeFile ? detectLanguage(activeFile.path) : null;
+  const shouldRunAsWebContainerProject =
+    hasPackageJson &&
+    (!activeFile || isWebContainerProjectFile(activeFile.path));
+
+  const appendStreamLog = useCallback((chunk: string) => {
+    streamLogRef.current += chunk;
+    // Cap in-memory terminal scrollback to avoid unbounded growth.
+    if (streamLogRef.current.length > 64_000) {
+      streamLogRef.current = streamLogRef.current.slice(-48_000);
+    }
+    setStreamLog(streamLogRef.current);
+  }, []);
+
+  const clearStreamLog = useCallback(() => {
+    streamLogRef.current = "";
+    setStreamLog("");
+  }, []);
+
+  const handleStopExecution = useCallback(() => {
+    if (activeRuntime === "pyodide") {
+      stopPythonRunner();
+      setStatusMessage("Python worker terminated.");
+    } else if (activeRuntime === "webcontainer" || isServerRunning) {
+      stopWebContainerProcess();
+      setIsServerRunning(false);
+      setStatusMessage("WebContainer process stopped.");
+      appendStreamLog("\n[stopped] Process terminated by user.\n");
+    }
+    runningRef.current = false;
+    setIsRunning(false);
+    setActiveRuntime(null);
+  }, [activeRuntime, isServerRunning, appendStreamLog]);
+
+  const handleEditorChange = useCallback(
+    (path: VfsPath, content: string) => {
+      updateFileContent(path, content);
+      if (isServerRunning) {
+        void syncFileToWebContainer(path, content).catch(() => {
+          // Non-fatal; file remains saved in local VFS.
+        });
+      }
+    },
+    [updateFileContent, isServerRunning]
+  );
 
   const handleSelectFile = useCallback((path: VfsPath) => {
     setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
@@ -236,6 +347,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           ? activeFile.path
           : null;
     if (!target) return;
+    setPreviewUrl(null);
     setPreviewSourcePath(target);
     setPreviewSrcDoc(buildHtmlPreview(target, vfs));
   }, [previewSourcePath, activeFile, vfs]);
@@ -254,10 +366,128 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       setConsoleOpen(true);
 
       const monacoLang = detectLanguage(targetFile.path);
-      const mode = getExecutionMode(monacoLang);
       const isVerification = Boolean(options?.isVerification);
+      const projectHasPackageJson = Boolean(vfsSnapshot["package.json"]);
 
+      // 1) WebContainer project execution when package.json exists for JS/TS/React/HTML/CSS files.
+      if (
+        projectHasPackageJson &&
+        isWebContainerProjectFile(targetFile.path)
+      ) {
+        runningRef.current = true;
+        setIsRunning(true);
+        setActiveRuntime("webcontainer");
+        setConsoleTab("output");
+        setRunFilePath(targetFile.path);
+        setRunResult(null);
+        setRunError(null);
+        setPreviewUrl(null);
+        setPreviewSrcDoc(null);
+        clearStreamLog();
+        setLastRunWasVerification(isVerification);
+
+        let didStartServer = false;
+        try {
+          const wcResult = await startWebContainerProject(vfsSnapshot, {
+            entryPath: targetFile.path,
+            onLog: appendStreamLog,
+            onStatus: (msg) => setStatusMessage(msg),
+            onServerReady: (url) => {
+              setPreviewUrl(url);
+              setPreviewSourcePath("WebContainer");
+              setIsServerRunning(true);
+              setConsoleTab("preview");
+            },
+          });
+
+          if (wcResult.startedServer) {
+            didStartServer = true;
+            setIsServerRunning(true);
+            setRunResult({
+              output: "",
+              error: "",
+              status: "server running",
+              exitCode: 0,
+              time: null,
+              memory: null,
+            });
+            setFixAttemptCount(0);
+            setLastRunWasVerification(false);
+          } else {
+            const exitCode = wcResult.exitCode ?? 1;
+            setRunResult({
+              output: exitCode === 0 ? streamLogRef.current : "",
+              error: exitCode !== 0 ? streamLogRef.current : "",
+              status: exitCode === 0 ? "success" : "error",
+              exitCode,
+              time: null,
+              memory: null,
+            });
+            if (exitCode === 0) {
+              setFixAttemptCount(0);
+              setLastRunWasVerification(false);
+            }
+          }
+        } catch (err) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Failed to run project in WebContainer.";
+          appendStreamLog(`\n[error] ${message}\n`);
+          setRunError(message);
+          setStatusMessage(null);
+        } finally {
+          runningRef.current = false;
+          setIsRunning(false);
+          if (!didStartServer) {
+            setActiveRuntime(null);
+          }
+        }
+        return;
+      }
+
+      // 2) Python execution: Browser (Pyodide Worker) default vs. Cloud (OnlineCompiler).
+      if (monacoLang === "python" && pythonMode === "pyodide") {
+        runningRef.current = true;
+        setIsRunning(true);
+        setActiveRuntime("pyodide");
+        setConsoleTab("output");
+        setRunFilePath(targetFile.path);
+        setRunResult(null);
+        setRunError(null);
+        clearStreamLog();
+        setStatusMessage("Running Python in browser (Pyodide)…");
+        setLastRunWasVerification(isVerification);
+
+        try {
+          const result = await runPythonInBrowser({
+            code: targetFile.content,
+            entryPath: targetFile.path,
+            files: vfsSnapshot,
+            stdin,
+            onStatus: (msg) => setStatusMessage(msg),
+          });
+          setRunResult(result);
+          if (result.exitCode === 0) {
+            setFixAttemptCount(0);
+            setLastRunWasVerification(false);
+          }
+        } catch {
+          setRunError("Unexpected error in Pyodide worker.");
+        } finally {
+          runningRef.current = false;
+          setIsRunning(false);
+          setActiveRuntime(null);
+          setStatusMessage(null);
+        }
+        return;
+      }
+
+      const mode = getExecutionMode(monacoLang);
+
+      // 3) Static HTML Live Preview (no package.json).
       if (mode === "html-preview") {
+        setPreviewUrl(null);
         setPreviewSourcePath(targetFile.path);
         setPreviewSrcDoc(buildHtmlPreview(targetFile.path, vfsSnapshot));
         setConsoleTab("preview");
@@ -271,17 +501,21 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         setRunFilePath(targetFile.path);
         setLastRunWasVerification(false);
         setRunError(
-          `Execution is not supported for "${targetFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell, and html (Live Preview).`
+          `Execution is not supported for "${targetFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell, html (Live Preview), or a WebContainer project with package.json.`
         );
         return;
       }
 
+      // 4) Cloud execution via OnlineCompiler.io (C, C++, Java, Rust, Go, SQL, Bash, Cloud Python, standalone JS/TS).
       runningRef.current = true;
       setIsRunning(true);
+      setActiveRuntime("cloud");
       setConsoleTab("output");
       setRunFilePath(targetFile.path);
       setRunResult(null);
       setRunError(null);
+      clearStreamLog();
+      setStatusMessage("Running via OnlineCompiler.io…");
       setLastRunWasVerification(isVerification);
 
       try {
@@ -325,7 +559,6 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
 
         setRunResult(result);
         if (result.exitCode === 0) {
-          // Successful verification/run resets retry budget.
           setFixAttemptCount(0);
           setLastRunWasVerification(false);
         }
@@ -334,9 +567,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       } finally {
         runningRef.current = false;
         setIsRunning(false);
+        setActiveRuntime(null);
+        setStatusMessage(null);
       }
     },
-    [stdin]
+    [stdin, pythonMode, appendStreamLog, clearStreamLog]
   );
 
   const handleRunCode = useCallback(async () => {
@@ -370,7 +605,41 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
   }, [handleRunCode]);
 
+  const applyTemplate = useCallback(
+    (templateId: WorkspaceTemplateId) => {
+      stopPythonRunner();
+      stopWebContainerProcess();
+      const template = WORKSPACE_TEMPLATES[templateId];
+      replaceVfs(template.files);
+      const sortedTabs = Object.keys(template.files).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      setOpenTabs(sortedTabs);
+      setActivePath(template.activeFile);
+      setPendingDiff(null);
+      setRunResult(null);
+      setRunError(null);
+      setRunFilePath(null);
+      setPreviewSrcDoc(null);
+      setPreviewUrl(null);
+      setPreviewSourcePath(null);
+      setIsRunning(false);
+      setIsServerRunning(false);
+      setActiveRuntime(null);
+      setStatusMessage(null);
+      clearStreamLog();
+      setFixAttemptCount(0);
+      setLastRunWasVerification(false);
+      setConsoleTab("output");
+      setConsoleOpen(true);
+      setTemplatesMenuOpen(false);
+    },
+    [replaceVfs, clearStreamLog]
+  );
+
   const handleResetWorkspace = useCallback(() => {
+    stopPythonRunner();
+    stopWebContainerProcess();
     resetVfs();
     setOpenTabs(INITIAL_OPEN_TABS);
     setActivePath(DEFAULT_ACTIVE_FILE);
@@ -379,19 +648,27 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     setRunError(null);
     setRunFilePath(null);
     setPreviewSrcDoc(null);
+    setPreviewUrl(null);
     setPreviewSourcePath(null);
+    setIsRunning(false);
+    setIsServerRunning(false);
+    setActiveRuntime(null);
+    setStatusMessage(null);
+    clearStreamLog();
     setFixAttemptCount(0);
     setLastRunWasVerification(false);
     setConsoleTab("output");
     setConsoleOpen(true);
-  }, [resetVfs]);
+  }, [resetVfs, clearStreamLog]);
 
   const handleClearOutput = useCallback(() => {
     setRunResult(null);
     setRunError(null);
     setRunFilePath(null);
+    setStatusMessage(null);
+    clearStreamLog();
     setLastRunWasVerification(false);
-  }, []);
+  }, [clearStreamLog]);
 
   const handleReviewDiff = useCallback(
     (path: string, modifiedCode: string, fromErrorFix?: boolean) => {
@@ -416,10 +693,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const handleAcceptApplyDiff = useCallback(() => {
     if (!pendingDiff) return;
     const { path, modified } = pendingDiff;
-    updateFileContent(path, modified);
+    handleEditorChange(path, modified);
     setActivePath(path);
     setPendingDiff(null);
-  }, [pendingDiff, updateFileContent]);
+  }, [pendingDiff, handleEditorChange]);
 
   const handleAcceptApplyAndRerun = useCallback(() => {
     if (!pendingDiff) return;
@@ -430,8 +707,6 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       return;
     }
 
-    // Build an explicit fresh snapshot so execution uses the newly applied code
-    // immediately instead of reading stale React state.
     const updatedFile: VfsFile = {
       ...existing,
       content: modified,
@@ -440,13 +715,13 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     };
     const nextSnapshot: VfsMap = { ...vfs, [path]: updatedFile };
 
-    updateFileContent(path, modified);
+    handleEditorChange(path, modified);
     setActivePath(path);
     setPendingDiff(null);
     void executeFile(updatedFile, nextSnapshot, {
       isVerification: Boolean(fromErrorFix),
     });
-  }, [pendingDiff, vfs, updateFileContent, executeFile]);
+  }, [pendingDiff, vfs, handleEditorChange, executeFile]);
 
   const handleRequestFixError = useCallback(() => {
     if (!runError && (!runResult || runResult.exitCode === 0)) return;
@@ -463,7 +738,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       file: targetFile,
       retryCount: nextAttempt,
       errorContext: {
-        stderr: runError ?? runResult?.error ?? "",
+        stderr: runError ?? (runResult?.error || streamLogRef.current || ""),
         stdout: runResult?.output ?? "",
         exitCode: runResult?.exitCode ?? null,
         status: runError ? "error" : runResult?.status,
@@ -495,21 +770,22 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   );
 
   const pendingDiffFile = pendingDiff ? vfs[pendingDiff.path] : null;
+  const showStopButton =
+    (isRunning &&
+      (activeRuntime === "pyodide" || activeRuntime === "webcontainer")) ||
+    isServerRunning;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       {/* Top Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-950 px-3">
-        <div className="flex min-w-0 items-center gap-3">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950 px-3">
+        <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex shrink-0 items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-md bg-blue-600/20 text-blue-400 ring-1 ring-blue-500/30">
               <Code2 className="h-4 w-4" />
             </div>
             <span className="text-sm font-semibold tracking-tight text-zinc-100">
               Codexity
-            </span>
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              v0.1
             </span>
           </div>
 
@@ -530,7 +806,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             <span
               role="status"
               title={saveError ?? "Not saved"}
-              className="hidden items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300 sm:flex"
+              className="hidden items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300 xl:flex"
             >
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               Not saved
@@ -539,18 +815,72 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           {saveStatus === "saved" && hydrated && (
             <span
               role="status"
-              className="hidden items-center gap-1 text-[11px] text-zinc-500 sm:flex"
+              className="hidden items-center gap-1 text-[11px] text-zinc-500 xl:flex"
             >
               <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500/80" />
               Saved
             </span>
           )}
 
+          {/* Python Runtime Mode Toggle */}
+          <div
+            role="group"
+            aria-label="Python runtime mode"
+            className={`inline-flex items-center rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px] ${
+              activeMonacoLang === "python" ? "ring-1 ring-sky-500/30" : ""
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setPythonMode("pyodide")}
+              title="Run Python in browser via Pyodide Web Worker"
+              className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors ${
+                pythonMode === "pyodide"
+                  ? "bg-sky-600/25 font-medium text-sky-200"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Cpu className="h-3 w-3" />
+              <span className="hidden md:inline">Browser · Pyodide</span>
+              <span className="md:hidden">Pyodide</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPythonMode("cloud")}
+              title="Run Python in cloud via OnlineCompiler.io"
+              className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors ${
+                pythonMode === "cloud"
+                  ? "bg-zinc-700 font-medium text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Cloud className="h-3 w-3" />
+              <span className="hidden md:inline">Cloud · OnlineCompiler</span>
+              <span className="md:hidden">Cloud</span>
+            </button>
+          </div>
+
+          {showStopButton && (
+            <button
+              type="button"
+              onClick={handleStopExecution}
+              title="Stop running Python worker or WebContainer process"
+              className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/50 bg-rose-600/20 px-2.5 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-600/35"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              Stop
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void handleRunCode()}
             disabled={isRunning}
-            title="Run Code (Ctrl+Enter)"
+            title={
+              shouldRunAsWebContainerProject
+                ? "Run Project in WebContainer (Ctrl+Enter)"
+                : "Run Code (Ctrl+Enter)"
+            }
             className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-70"
           >
             {isRunning ? (
@@ -558,17 +888,63 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             ) : (
               <Play className="h-3.5 w-3.5 fill-current" />
             )}
-            {isRunning ? "Running…" : "Run Code"}
+            {isRunning
+              ? "Running…"
+              : shouldRunAsWebContainerProject
+                ? "Run Project (WebContainer)"
+                : "Run Code"}
           </button>
 
-          <button
-            type="button"
-            onClick={handleResetWorkspace}
-            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Reset Workspace
-          </button>
+          {/* Templates + Reset Menu */}
+          <div ref={templateMenuRef} className="relative flex items-center">
+            <button
+              type="button"
+              onClick={handleResetWorkspace}
+              title="Reset to default polyglot starter"
+              className="inline-flex items-center gap-1.5 rounded-l-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Reset</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTemplatesMenuOpen((prev) => !prev)}
+              aria-expanded={templatesMenuOpen}
+              aria-label="Open starter templates menu"
+              title="Starter Templates"
+              className="inline-flex items-center gap-1 rounded-r-md border border-l-0 border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <ChevronDown className="h-3 w-3" />
+            </button>
+
+            {templatesMenuOpen && (
+              <div
+                role="menu"
+                className="absolute top-full right-0 z-50 mt-1.5 w-64 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 p-1 shadow-2xl"
+              >
+                <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                  Workspace Templates
+                </div>
+                {Object.values(WORKSPACE_TEMPLATES).map((template) => (
+                  <button
+                    key={template.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => applyTemplate(template.id)}
+                    className="flex w-full flex-col items-start rounded-md px-2.5 py-2 text-left transition-colors hover:bg-zinc-800"
+                  >
+                    <span className="text-xs font-medium text-zinc-100">
+                      {template.label}
+                    </span>
+                    <span className="text-[11px] text-zinc-400">
+                      {template.description}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -663,7 +1039,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
                 onReject={handleRejectDiff}
               />
             ) : activeFile ? (
-              <CodeEditor file={activeFile} onChange={updateFileContent} />
+              <CodeEditor file={activeFile} onChange={handleEditorChange} />
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-2 bg-[#1e1e1e] px-6 text-center text-sm text-zinc-500">
                 <Code2 className="h-8 w-8 text-zinc-700" />
@@ -679,6 +1055,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             activeTab={consoleTab}
             onTabChange={setConsoleTab}
             isRunning={isRunning}
+            isServerRunning={isServerRunning}
+            statusMessage={statusMessage}
+            streamLog={streamLog}
+            onStop={handleStopExecution}
             runResult={runResult}
             runError={runError}
             runFilePath={runFilePath}
@@ -686,6 +1066,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             stdin={stdin}
             onStdinChange={setStdin}
             previewSrcDoc={previewSrcDoc}
+            previewUrl={previewUrl}
             previewSourcePath={previewSourcePath}
             onRefreshPreview={handleRefreshPreview}
             errorActionSlot={fixErrorSlot ?? defaultFixErrorButton}
