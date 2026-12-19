@@ -1,26 +1,36 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   AlertCircle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Code2,
+  Loader2,
   Play,
   RotateCcw,
-  Terminal,
-  Trash2,
   X,
 } from "lucide-react";
+import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
 import { FileExplorer } from "@/components/FileExplorer";
 import {
-  detectLanguage,
-  type VfsPath,
-} from "@/types/vfs";
+  RUN_LIMITS,
+  getExecutionMode,
+  type RunFilePayload,
+  type RunResponse,
+} from "@/lib/compilers";
+import { buildHtmlPreview } from "@/lib/html-preview";
 import { DEFAULT_ACTIVE_FILE, STARTER_PROJECT } from "@/lib/starter-project";
+import { measureBytes } from "@/lib/vfs/storage";
 import { useVfs, type VfsMutationResult } from "@/lib/vfs/useVfs";
+import { detectLanguage, type VfsMap, type VfsPath } from "@/types/vfs";
 
 const CodeEditor = dynamic(() => import("@/components/CodeEditor"), {
   ssr: false,
@@ -31,27 +41,53 @@ const CodeEditor = dynamic(() => import("@/components/CodeEditor"), {
   ),
 });
 
-interface ConsoleEntry {
-  id: number;
-  level: "info" | "output" | "warn" | "error";
-  timestamp: string;
-  message: string;
+interface WorkbenchProps {
+  /** Reserved right-side panel slot for Sprint 2B's AI Assistant. */
+  assistantSlot?: ReactNode;
+  /** Reserved slot in the error output header for Sprint 2B's "Fix Error with AI" button. */
+  fixErrorSlot?: ReactNode;
 }
 
 const INITIAL_OPEN_TABS: VfsPath[] = Object.keys(STARTER_PROJECT).sort((a, b) =>
   a.localeCompare(b)
 );
 
-function formatTime(): string {
-  return new Date().toLocaleTimeString([], {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+function getDirName(path: VfsPath): string {
+  const index = path.lastIndexOf("/");
+  return index === -1 ? "" : path.slice(0, index);
 }
 
-export function Workbench() {
+function collectHelperFiles(
+  entryPath: VfsPath,
+  entryContent: string,
+  vfs: VfsMap
+): RunFilePayload[] {
+  const entryDir = getDirName(entryPath);
+  let totalBytes = measureBytes(entryContent);
+
+  const candidates = Object.keys(vfs)
+    .filter((path) => path !== entryPath)
+    .sort((a, b) => {
+      const aSameDir = getDirName(a) === entryDir ? 0 : 1;
+      const bSameDir = getDirName(b) === entryDir ? 0 : 1;
+      if (aSameDir !== bSameDir) return aSameDir - bSameDir;
+      return a.localeCompare(b);
+    });
+
+  const helperFiles: RunFilePayload[] = [];
+  for (const path of candidates) {
+    if (helperFiles.length >= RUN_LIMITS.maxFiles) break;
+    const content = vfs[path].content;
+    const fileBytes = measureBytes(path) + measureBytes(content);
+    if (totalBytes + fileBytes > RUN_LIMITS.maxTotalBytes) continue;
+    totalBytes += fileBytes;
+    helperFiles.push({ name: path, content });
+  }
+
+  return helperFiles;
+}
+
+export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) {
   const {
     vfs,
     hydrated,
@@ -68,28 +104,18 @@ export function Workbench() {
     DEFAULT_ACTIVE_FILE
   );
   const [consoleOpen, setConsoleOpen] = useState(true);
-  const [logs, setLogs] = useState<ConsoleEntry[]>([
-    {
-      id: 1,
-      level: "info",
-      timestamp: "--:--:--",
-      message: "Codexity v0.1 ready. Workspace persists under localStorage key \"codexity_vfs_v1\".",
-    },
-  ]);
-
-  const nextLogIdRef = useRef(2);
-  const consoleEndRef = useRef<HTMLDivElement>(null);
-
-  const appendLog = useCallback(
-    (level: ConsoleEntry["level"], message: string) => {
-      const id = nextLogIdRef.current++;
-      setLogs((prev) => [
-        ...prev,
-        { id, level, timestamp: formatTime(), message },
-      ]);
-    },
-    []
+  const [consoleTab, setConsoleTab] = useState<ConsoleTab>("output");
+  const [stdin, setStdin] = useState("");
+  const [isRunning, setIsRunning] = useState(false);
+  const [runResult, setRunResult] = useState<RunResponse | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [runFilePath, setRunFilePath] = useState<string | null>(null);
+  const [previewSrcDoc, setPreviewSrcDoc] = useState<string | null>(null);
+  const [previewSourcePath, setPreviewSourcePath] = useState<VfsPath | null>(
+    null
   );
+
+  const runningRef = useRef(false);
 
   // Derive visible tabs & active file strictly from existing VFS entries so
   // deleted files or multi-tab removals never leave dangling tabs.
@@ -107,12 +133,6 @@ export function Workbench() {
 
   const activeFile = resolvedActivePath ? vfs[resolvedActivePath] : null;
 
-  useEffect(() => {
-    if (consoleOpen) {
-      consoleEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [logs, consoleOpen]);
-
   const handleSelectFile = useCallback((path: VfsPath) => {
     setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
     setActivePath(path);
@@ -126,21 +146,20 @@ export function Workbench() {
           prev.includes(result.path) ? prev : [...prev, result.path]
         );
         setActivePath(result.path);
-        appendLog(
-          "info",
-          `Created ${result.path} (${detectLanguage(result.path)})`
-        );
       }
       return result;
     },
-    [createFile, appendLog]
+    [createFile]
   );
 
   const handleDeleteFile = useCallback(
     (path: VfsPath) => {
       const result = deleteFile(path);
       if (!result.ok) {
-        appendLog("error", result.error);
+        setConsoleOpen(true);
+        setConsoleTab("output");
+        setRunResult(null);
+        setRunError(result.error);
         return;
       }
 
@@ -154,51 +173,148 @@ export function Workbench() {
         });
         return nextTabs;
       });
-      appendLog("warn", `Deleted ${path}`);
     },
-    [deleteFile, appendLog]
+    [deleteFile]
   );
 
-  const handleCloseTab = useCallback(
-    (path: VfsPath) => {
-      setOpenTabs((prev) => {
-        const index = prev.indexOf(path);
-        const nextTabs = prev.filter((item) => item !== path);
-        setActivePath((current) => {
-          if (current !== path) return current;
-          if (nextTabs.length === 0) return null;
-          return nextTabs[Math.min(index, nextTabs.length - 1)] ?? null;
-        });
-        return nextTabs;
+  const handleCloseTab = useCallback((path: VfsPath) => {
+    setOpenTabs((prev) => {
+      const index = prev.indexOf(path);
+      const nextTabs = prev.filter((item) => item !== path);
+      setActivePath((current) => {
+        if (current !== path) return current;
+        if (nextTabs.length === 0) return null;
+        return nextTabs[Math.min(index, nextTabs.length - 1)] ?? null;
       });
-    },
-    []
-  );
+      return nextTabs;
+    });
+  }, []);
 
-  const handleRunCode = useCallback(() => {
+  const handleRefreshPreview = useCallback(() => {
+    const target =
+      previewSourcePath && vfs[previewSourcePath]
+        ? previewSourcePath
+        : activeFile && detectLanguage(activeFile.path) === "html"
+          ? activeFile.path
+          : null;
+    if (!target) return;
+    setPreviewSourcePath(target);
+    setPreviewSrcDoc(buildHtmlPreview(target, vfs));
+  }, [previewSourcePath, activeFile, vfs]);
+
+  const handleRunCode = useCallback(async () => {
+    if (runningRef.current) return;
     setConsoleOpen(true);
+
     if (!activeFile) {
-      appendLog("warn", "No active file selected to run.");
+      setConsoleTab("output");
+      setRunResult(null);
+      setRunFilePath(null);
+      setRunError("No active file selected to run.");
       return;
     }
 
-    const language = detectLanguage(activeFile.path);
-    appendLog(
-      "output",
-      `[run] ${activeFile.path} (${language}) — placeholder execution in Codexity v0.1. Runtime routing (WebContainers / Pyodide / Judge) is scheduled next per ARCHITECTURE.md §4.`
-    );
-  }, [activeFile, appendLog]);
+    const monacoLang = detectLanguage(activeFile.path);
+    const mode = getExecutionMode(monacoLang);
+
+    if (mode === "html-preview") {
+      setPreviewSourcePath(activeFile.path);
+      setPreviewSrcDoc(buildHtmlPreview(activeFile.path, vfs));
+      setConsoleTab("preview");
+      return;
+    }
+
+    if (mode === "unsupported") {
+      setConsoleTab("output");
+      setRunResult(null);
+      setRunFilePath(activeFile.path);
+      setRunError(
+        `Execution is not supported for "${activeFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell, and html (Live Preview).`
+      );
+      return;
+    }
+
+    runningRef.current = true;
+    setIsRunning(true);
+    setConsoleTab("output");
+    setRunFilePath(activeFile.path);
+    setRunResult(null);
+    setRunError(null);
+
+    try {
+      const files = collectHelperFiles(activeFile.path, activeFile.content, vfs);
+      const response = await fetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          language: monacoLang,
+          code: activeFile.content,
+          input: stdin,
+          files,
+        }),
+      });
+
+      const data = (await response.json()) as Partial<RunResponse> & {
+        error?: string;
+      };
+
+      if (!response.ok) {
+        setRunError(
+          typeof data.error === "string"
+            ? data.error
+            : `Execution request failed with HTTP ${response.status}.`
+        );
+        return;
+      }
+
+      setRunResult({
+        output: typeof data.output === "string" ? data.output : "",
+        error: typeof data.error === "string" ? data.error : "",
+        status: typeof data.status === "string" ? data.status : "unknown",
+        exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
+        time: typeof data.time === "number" ? data.time : null,
+        memory: typeof data.memory === "number" ? data.memory : null,
+      });
+    } catch {
+      setRunError("Network error while calling /api/run.");
+    } finally {
+      runningRef.current = false;
+      setIsRunning(false);
+    }
+  }, [activeFile, vfs, stdin]);
+
+  // Global Ctrl+Enter / Cmd+Enter shortcut (capture phase so it works inside Monaco).
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        void handleRunCode();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
+  }, [handleRunCode]);
 
   const handleResetWorkspace = useCallback(() => {
     resetVfs();
     setOpenTabs(INITIAL_OPEN_TABS);
     setActivePath(DEFAULT_ACTIVE_FILE);
+    setRunResult(null);
+    setRunError(null);
+    setRunFilePath(null);
+    setPreviewSrcDoc(null);
+    setPreviewSourcePath(null);
+    setConsoleTab("output");
     setConsoleOpen(true);
-    appendLog("warn", "Workspace reset to starter project.");
-  }, [resetVfs, appendLog]);
+  }, [resetVfs]);
 
-  const handleClearConsole = useCallback(() => {
-    setLogs([]);
+  const handleClearOutput = useCallback(() => {
+    setRunResult(null);
+    setRunError(null);
+    setRunFilePath(null);
   }, []);
 
   return (
@@ -251,11 +367,17 @@ export function Workbench() {
 
           <button
             type="button"
-            onClick={handleRunCode}
-            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500"
+            onClick={() => void handleRunCode()}
+            disabled={isRunning}
+            title="Run Code (Ctrl+Enter)"
+            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-70"
           >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            Run Code
+            {isRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5 fill-current" />
+            )}
+            {isRunning ? "Running…" : "Run Code"}
           </button>
 
           <button
@@ -340,90 +462,27 @@ export function Workbench() {
           </div>
 
           {/* Collapsible Console Panel */}
-          <section
-            aria-label="Console"
-            className={`flex shrink-0 flex-col border-t border-zinc-800 bg-zinc-950 transition-[height] duration-150 ${
-              consoleOpen ? "h-48" : "h-9"
-            }`}
-          >
-            <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800/80 px-3">
-              <button
-                type="button"
-                onClick={() => setConsoleOpen((prev) => !prev)}
-                className="flex items-center gap-2 text-xs font-medium text-zinc-300 transition-colors hover:text-zinc-100"
-                aria-expanded={consoleOpen}
-              >
-                <Terminal className="h-3.5 w-3.5 text-zinc-400" />
-                <span>Console</span>
-                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                  {logs.length}
-                </span>
-              </button>
-
-              <div className="flex items-center gap-1">
-                {consoleOpen && (
-                  <button
-                    type="button"
-                    onClick={handleClearConsole}
-                    title="Clear Console"
-                    aria-label="Clear console"
-                    className="rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setConsoleOpen((prev) => !prev)}
-                  title={consoleOpen ? "Collapse Console" : "Expand Console"}
-                  aria-label={consoleOpen ? "Collapse console" : "Expand console"}
-                  className="rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
-                >
-                  {consoleOpen ? (
-                    <ChevronDown className="h-4 w-4" />
-                  ) : (
-                    <ChevronUp className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {consoleOpen && (
-              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2 font-mono text-xs">
-                {logs.length === 0 ? (
-                  <p className="text-zinc-600">Console output cleared.</p>
-                ) : (
-                  <ul className="space-y-1">
-                    {logs.map((entry) => {
-                      const colorClass =
-                        entry.level === "error"
-                          ? "text-rose-400"
-                          : entry.level === "warn"
-                            ? "text-amber-300"
-                            : entry.level === "output"
-                              ? "text-emerald-300"
-                              : "text-zinc-400";
-                      return (
-                        <li
-                          key={entry.id}
-                          className="flex items-start gap-2.5 leading-relaxed"
-                        >
-                          <span className="shrink-0 text-zinc-600">
-                            {entry.timestamp}
-                          </span>
-                          <span className={`whitespace-pre-wrap break-words ${colorClass}`}>
-                            {entry.message}
-                          </span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-                <div ref={consoleEndRef} />
-              </div>
-            )}
-          </section>
+          <ConsolePanel
+            open={consoleOpen}
+            onToggleOpen={() => setConsoleOpen((prev) => !prev)}
+            activeTab={consoleTab}
+            onTabChange={setConsoleTab}
+            isRunning={isRunning}
+            runResult={runResult}
+            runError={runError}
+            runFilePath={runFilePath}
+            onClearOutput={handleClearOutput}
+            stdin={stdin}
+            onStdinChange={setStdin}
+            previewSrcDoc={previewSrcDoc}
+            previewSourcePath={previewSourcePath}
+            onRefreshPreview={handleRefreshPreview}
+            errorActionSlot={fixErrorSlot}
+          />
         </main>
+
+        {/* Reserved right-side slot for Sprint 2B's AI Assistant panel */}
+        {assistantSlot}
       </div>
     </div>
   );
