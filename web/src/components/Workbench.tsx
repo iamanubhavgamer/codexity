@@ -16,8 +16,14 @@ import {
   Loader2,
   Play,
   RotateCcw,
+  Sparkles,
+  Wrench,
   X,
 } from "lucide-react";
+import {
+  AiAssistantPanel,
+  type FixRequest,
+} from "@/components/AiAssistantPanel";
 import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
 import { FileExplorer } from "@/components/FileExplorer";
 import {
@@ -114,8 +120,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const [previewSourcePath, setPreviewSourcePath] = useState<VfsPath | null>(
     null
   );
+  const [aiOpen, setAiOpen] = useState(true);
+  const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
 
   const runningRef = useRef(false);
+  const nextFixIdRef = useRef(1);
 
   // Derive visible tabs & active file strictly from existing VFS entries so
   // deleted files or multi-tab removals never leave dangling tabs.
@@ -317,6 +326,36 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     setRunFilePath(null);
   }, []);
 
+  const handleRequestFixError = useCallback(() => {
+    if (!runError && (!runResult || runResult.exitCode === 0)) return;
+    const targetFile = (runFilePath ? vfs[runFilePath] : null) ?? activeFile;
+    if (!targetFile) return;
+
+    setAiOpen(true);
+    setFixRequest({
+      id: nextFixIdRef.current++,
+      file: targetFile,
+      errorContext: {
+        stderr: runError ?? runResult?.error ?? "",
+        stdout: runResult?.output ?? "",
+        exitCode: runResult?.exitCode ?? null,
+        status: runError ? "error" : runResult?.status,
+      },
+    });
+  }, [activeFile, runError, runResult, runFilePath, vfs]);
+
+  const defaultFixErrorButton = (
+    <button
+      type="button"
+      onClick={handleRequestFixError}
+      disabled={!activeFile}
+      className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      <Wrench className="h-3 w-3" />
+      Fix Error with AI
+    </button>
+  );
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       {/* Top Bar */}
@@ -387,6 +426,21 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset Workspace
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAiOpen((prev) => !prev)}
+            aria-pressed={aiOpen}
+            title="Toggle AI Assistant"
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              aiOpen
+                ? "border-blue-500/50 bg-blue-600/20 text-blue-300"
+                : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">AI</span>
           </button>
         </div>
       </header>
@@ -477,12 +531,25 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             previewSrcDoc={previewSrcDoc}
             previewSourcePath={previewSourcePath}
             onRefreshPreview={handleRefreshPreview}
-            errorActionSlot={fixErrorSlot}
+            errorActionSlot={fixErrorSlot ?? defaultFixErrorButton}
           />
         </main>
 
-        {/* Reserved right-side slot for Sprint 2B's AI Assistant panel */}
-        {assistantSlot}
+        {assistantSlot ?? (
+          <AiAssistantPanel
+            open={aiOpen}
+            onClose={() => setAiOpen(false)}
+            activeFile={activeFile}
+            onApplyCode={updateFileContent}
+            latestRun={{
+              result: runResult,
+              error: runError,
+              filePath: runFilePath,
+            }}
+            fixRequest={fixRequest}
+            onRequestFixError={handleRequestFixError}
+          />
+        )}
       </div>
     </div>
   );
