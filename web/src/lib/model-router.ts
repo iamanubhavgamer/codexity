@@ -6,6 +6,8 @@
  * Never import it in client components.
  */
 
+import { parseAiResponse } from "@/lib/ai-response";
+
 export type ModelProviderId = "ollama" | "groq" | "openrouter";
 
 export type ChatRole = "system" | "user" | "assistant";
@@ -45,6 +47,7 @@ export interface NormalizedChatResponse {
 
 export type StreamChunk =
   | { type: "start"; id: string; providerId: ModelProviderId; model: string }
+  | { type: "thinking"; text: string }
   | { type: "delta"; text: string }
   | { type: "usage"; promptTokens: number; completionTokens: number }
   | {
@@ -235,28 +238,6 @@ function mapHttpError(
   );
 }
 
-function extractThinking(rawContent: string): {
-  content: string;
-  thinking?: string;
-} {
-  const thinkBlocks: string[] = [];
-  const cleaned = rawContent
-    .replace(/<think>([\s\S]*?)<\/think>/gi, (_match, inner: string) => {
-      const trimmed = inner.trim();
-      if (trimmed) thinkBlocks.push(trimmed);
-      return "";
-    })
-    .trim();
-
-  if (thinkBlocks.length === 0) {
-    return { content: rawContent };
-  }
-  return {
-    content: cleaned,
-    thinking: thinkBlocks.join("\n\n"),
-  };
-}
-
 function resolveUpstreamRequest(params: ChatCompletionParams) {
   const provider: ModelProviderId = params.provider ?? getDefaultProvider();
   const model = params.model?.trim() || getDefaultModel(provider);
@@ -385,18 +366,15 @@ export async function routeChatCompletion(
       prompt_eval_count?: number;
       eval_count?: number;
     };
-    const rawContent = typeof data.message?.content === "string" ? data.message.content : "";
-    const parsed = extractThinking(rawContent);
-    const thinking =
-      typeof data.message?.thinking === "string" && data.message.thinking.trim()
-        ? data.message.thinking.trim()
-        : parsed.thinking;
+    const rawContent =
+      typeof data.message?.content === "string" ? data.message.content : "";
+    const parsed = parseAiResponse(rawContent, data.message?.thinking);
 
     return {
       provider: req.provider,
       model: data.model || req.model,
-      content: parsed.content,
-      ...(thinking ? { thinking } : {}),
+      content: parsed.answer,
+      ...(parsed.thinking ? { thinking: parsed.thinking } : {}),
       usage: {
         promptTokens: data.prompt_eval_count,
         completionTokens: data.eval_count,
@@ -406,16 +384,19 @@ export async function routeChatCompletion(
 
   const data = raw as {
     model?: string;
-    choices?: { message?: { content?: string } }[];
+    choices?: { message?: { content?: string; reasoning?: string } }[];
     usage?: { prompt_tokens?: number; completion_tokens?: number };
   };
   const rawContent = data.choices?.[0]?.message?.content ?? "";
-  const parsed = extractThinking(rawContent);
+  const parsed = parseAiResponse(
+    rawContent,
+    data.choices?.[0]?.message?.reasoning
+  );
 
   return {
     provider: req.provider,
     model: data.model || req.model,
-    content: parsed.content,
+    content: parsed.answer,
     ...(parsed.thinking ? { thinking: parsed.thinking } : {}),
     usage: {
       promptTokens: data.usage?.prompt_tokens,
@@ -516,7 +497,7 @@ export async function* streamChatCompletion(
 
         if (req.provider === "ollama") {
           let chunk: {
-            message?: { content?: string };
+            message?: { content?: string; thinking?: string };
             done?: boolean;
             done_reason?: string;
             prompt_eval_count?: number;
@@ -539,6 +520,10 @@ export async function* streamChatCompletion(
             yield { type: "done", finishReason: "error" };
             finished = true;
             return;
+          }
+
+          if (chunk.message?.thinking) {
+            yield { type: "thinking", text: chunk.message.thinking };
           }
 
           if (chunk.message?.content) {

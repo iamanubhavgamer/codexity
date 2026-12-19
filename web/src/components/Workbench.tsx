@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   AiAssistantPanel,
+  MAX_FIX_ATTEMPTS,
   type FixRequest,
 } from "@/components/AiAssistantPanel";
 import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
@@ -36,7 +37,12 @@ import { buildHtmlPreview } from "@/lib/html-preview";
 import { DEFAULT_ACTIVE_FILE, STARTER_PROJECT } from "@/lib/starter-project";
 import { measureBytes } from "@/lib/vfs/storage";
 import { useVfs, type VfsMutationResult } from "@/lib/vfs/useVfs";
-import { detectLanguage, type VfsMap, type VfsPath } from "@/types/vfs";
+import {
+  detectLanguage,
+  type VfsFile,
+  type VfsMap,
+  type VfsPath,
+} from "@/types/vfs";
 
 const CodeEditor = dynamic(() => import("@/components/CodeEditor"), {
   ssr: false,
@@ -46,6 +52,22 @@ const CodeEditor = dynamic(() => import("@/components/CodeEditor"), {
     </div>
   ),
 });
+
+const DiffPreview = dynamic(() => import("@/components/DiffPreview"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex h-full w-full items-center justify-center bg-[#1e1e1e] text-xs text-zinc-500">
+      Loading diff preview…
+    </div>
+  ),
+});
+
+interface PendingDiff {
+  path: VfsPath;
+  original: string;
+  modified: string;
+  fromErrorFix?: boolean;
+}
 
 interface WorkbenchProps {
   /** Reserved right-side panel slot for Sprint 2B's AI Assistant. */
@@ -121,6 +143,9 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     null
   );
   const [aiOpen, setAiOpen] = useState(true);
+  const [pendingDiff, setPendingDiff] = useState<PendingDiff | null>(null);
+  const [fixAttemptCount, setFixAttemptCount] = useState(0);
+  const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
 
   const runningRef = useRef(false);
@@ -145,6 +170,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const handleSelectFile = useCallback((path: VfsPath) => {
     setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
     setActivePath(path);
+    setPendingDiff(null);
   }, []);
 
   const handleCreateFile = useCallback(
@@ -155,6 +181,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           prev.includes(result.path) ? prev : [...prev, result.path]
         );
         setActivePath(result.path);
+        setPendingDiff(null);
       }
       return result;
     },
@@ -172,6 +199,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         return;
       }
 
+      setPendingDiff((curr) => (curr?.path === path ? null : curr));
       setOpenTabs((prev) => {
         const index = prev.indexOf(path);
         const nextTabs = prev.filter((item) => item !== path);
@@ -187,6 +215,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   );
 
   const handleCloseTab = useCallback((path: VfsPath) => {
+    setPendingDiff((curr) => (curr?.path === path ? null : curr));
     setOpenTabs((prev) => {
       const index = prev.indexOf(path);
       const nextTabs = prev.filter((item) => item !== path);
@@ -211,11 +240,108 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     setPreviewSrcDoc(buildHtmlPreview(target, vfs));
   }, [previewSourcePath, activeFile, vfs]);
 
-  const handleRunCode = useCallback(async () => {
-    if (runningRef.current) return;
-    setConsoleOpen(true);
+  /**
+   * Executes a specific file snapshot directly (avoiding stale React state
+   * when triggered immediately after "Accept, Apply & Re-Run").
+   */
+  const executeFile = useCallback(
+    async (
+      targetFile: VfsFile,
+      vfsSnapshot: VfsMap,
+      options?: { isVerification?: boolean }
+    ) => {
+      if (runningRef.current) return;
+      setConsoleOpen(true);
 
+      const monacoLang = detectLanguage(targetFile.path);
+      const mode = getExecutionMode(monacoLang);
+      const isVerification = Boolean(options?.isVerification);
+
+      if (mode === "html-preview") {
+        setPreviewSourcePath(targetFile.path);
+        setPreviewSrcDoc(buildHtmlPreview(targetFile.path, vfsSnapshot));
+        setConsoleTab("preview");
+        setLastRunWasVerification(false);
+        return;
+      }
+
+      if (mode === "unsupported") {
+        setConsoleTab("output");
+        setRunResult(null);
+        setRunFilePath(targetFile.path);
+        setLastRunWasVerification(false);
+        setRunError(
+          `Execution is not supported for "${targetFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell, and html (Live Preview).`
+        );
+        return;
+      }
+
+      runningRef.current = true;
+      setIsRunning(true);
+      setConsoleTab("output");
+      setRunFilePath(targetFile.path);
+      setRunResult(null);
+      setRunError(null);
+      setLastRunWasVerification(isVerification);
+
+      try {
+        const files = collectHelperFiles(
+          targetFile.path,
+          targetFile.content,
+          vfsSnapshot
+        );
+        const response = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            language: monacoLang,
+            code: targetFile.content,
+            input: stdin,
+            files,
+          }),
+        });
+
+        const data = (await response.json()) as Partial<RunResponse> & {
+          error?: string;
+        };
+
+        if (!response.ok) {
+          setRunError(
+            typeof data.error === "string"
+              ? data.error
+              : `Execution request failed with HTTP ${response.status}.`
+          );
+          return;
+        }
+
+        const result: RunResponse = {
+          output: typeof data.output === "string" ? data.output : "",
+          error: typeof data.error === "string" ? data.error : "",
+          status: typeof data.status === "string" ? data.status : "unknown",
+          exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
+          time: typeof data.time === "number" ? data.time : null,
+          memory: typeof data.memory === "number" ? data.memory : null,
+        };
+
+        setRunResult(result);
+        if (result.exitCode === 0) {
+          // Successful verification/run resets retry budget.
+          setFixAttemptCount(0);
+          setLastRunWasVerification(false);
+        }
+      } catch {
+        setRunError("Network error while calling /api/run.");
+      } finally {
+        runningRef.current = false;
+        setIsRunning(false);
+      }
+    },
+    [stdin]
+  );
+
+  const handleRunCode = useCallback(async () => {
     if (!activeFile) {
+      setConsoleOpen(true);
       setConsoleTab("output");
       setRunResult(null);
       setRunFilePath(null);
@@ -223,74 +349,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       return;
     }
 
-    const monacoLang = detectLanguage(activeFile.path);
-    const mode = getExecutionMode(monacoLang);
-
-    if (mode === "html-preview") {
-      setPreviewSourcePath(activeFile.path);
-      setPreviewSrcDoc(buildHtmlPreview(activeFile.path, vfs));
-      setConsoleTab("preview");
-      return;
+    if (runFilePath !== activeFile.path) {
+      setFixAttemptCount(0);
     }
-
-    if (mode === "unsupported") {
-      setConsoleTab("output");
-      setRunResult(null);
-      setRunFilePath(activeFile.path);
-      setRunError(
-        `Execution is not supported for "${activeFile.path}" (${monacoLang}). Supported: python, cpp, c, java, rust, go, typescript, javascript, sql, shell, and html (Live Preview).`
-      );
-      return;
-    }
-
-    runningRef.current = true;
-    setIsRunning(true);
-    setConsoleTab("output");
-    setRunFilePath(activeFile.path);
-    setRunResult(null);
-    setRunError(null);
-
-    try {
-      const files = collectHelperFiles(activeFile.path, activeFile.content, vfs);
-      const response = await fetch("/api/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          language: monacoLang,
-          code: activeFile.content,
-          input: stdin,
-          files,
-        }),
-      });
-
-      const data = (await response.json()) as Partial<RunResponse> & {
-        error?: string;
-      };
-
-      if (!response.ok) {
-        setRunError(
-          typeof data.error === "string"
-            ? data.error
-            : `Execution request failed with HTTP ${response.status}.`
-        );
-        return;
-      }
-
-      setRunResult({
-        output: typeof data.output === "string" ? data.output : "",
-        error: typeof data.error === "string" ? data.error : "",
-        status: typeof data.status === "string" ? data.status : "unknown",
-        exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
-        time: typeof data.time === "number" ? data.time : null,
-        memory: typeof data.memory === "number" ? data.memory : null,
-      });
-    } catch {
-      setRunError("Network error while calling /api/run.");
-    } finally {
-      runningRef.current = false;
-      setIsRunning(false);
-    }
-  }, [activeFile, vfs, stdin]);
+    await executeFile(activeFile, vfs, { isVerification: false });
+  }, [activeFile, vfs, runFilePath, executeFile]);
 
   // Global Ctrl+Enter / Cmd+Enter shortcut (capture phase so it works inside Monaco).
   useEffect(() => {
@@ -311,11 +374,14 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     resetVfs();
     setOpenTabs(INITIAL_OPEN_TABS);
     setActivePath(DEFAULT_ACTIVE_FILE);
+    setPendingDiff(null);
     setRunResult(null);
     setRunError(null);
     setRunFilePath(null);
     setPreviewSrcDoc(null);
     setPreviewSourcePath(null);
+    setFixAttemptCount(0);
+    setLastRunWasVerification(false);
     setConsoleTab("output");
     setConsoleOpen(true);
   }, [resetVfs]);
@@ -324,17 +390,78 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     setRunResult(null);
     setRunError(null);
     setRunFilePath(null);
+    setLastRunWasVerification(false);
   }, []);
+
+  const handleReviewDiff = useCallback(
+    (path: string, modifiedCode: string, fromErrorFix?: boolean) => {
+      const target = vfs[path];
+      if (!target) return;
+      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      setActivePath(path);
+      setPendingDiff({
+        path,
+        original: target.content,
+        modified: modifiedCode,
+        fromErrorFix,
+      });
+    },
+    [vfs]
+  );
+
+  const handleRejectDiff = useCallback(() => {
+    setPendingDiff(null);
+  }, []);
+
+  const handleAcceptApplyDiff = useCallback(() => {
+    if (!pendingDiff) return;
+    const { path, modified } = pendingDiff;
+    updateFileContent(path, modified);
+    setActivePath(path);
+    setPendingDiff(null);
+  }, [pendingDiff, updateFileContent]);
+
+  const handleAcceptApplyAndRerun = useCallback(() => {
+    if (!pendingDiff) return;
+    const { path, modified, fromErrorFix } = pendingDiff;
+    const existing = vfs[path];
+    if (!existing) {
+      setPendingDiff(null);
+      return;
+    }
+
+    // Build an explicit fresh snapshot so execution uses the newly applied code
+    // immediately instead of reading stale React state.
+    const updatedFile: VfsFile = {
+      ...existing,
+      content: modified,
+      version: existing.version + 1,
+      updatedAt: Date.now(),
+    };
+    const nextSnapshot: VfsMap = { ...vfs, [path]: updatedFile };
+
+    updateFileContent(path, modified);
+    setActivePath(path);
+    setPendingDiff(null);
+    void executeFile(updatedFile, nextSnapshot, {
+      isVerification: Boolean(fromErrorFix),
+    });
+  }, [pendingDiff, vfs, updateFileContent, executeFile]);
 
   const handleRequestFixError = useCallback(() => {
     if (!runError && (!runResult || runResult.exitCode === 0)) return;
+    if (fixAttemptCount >= MAX_FIX_ATTEMPTS) return;
+
     const targetFile = (runFilePath ? vfs[runFilePath] : null) ?? activeFile;
     if (!targetFile) return;
 
+    const nextAttempt = fixAttemptCount + 1;
+    setFixAttemptCount(nextAttempt);
     setAiOpen(true);
     setFixRequest({
       id: nextFixIdRef.current++,
       file: targetFile,
+      retryCount: nextAttempt,
       errorContext: {
         stderr: runError ?? runResult?.error ?? "",
         stdout: runResult?.output ?? "",
@@ -342,9 +469,12 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         status: runError ? "error" : runResult?.status,
       },
     });
-  }, [activeFile, runError, runResult, runFilePath, vfs]);
+  }, [activeFile, runError, runResult, runFilePath, vfs, fixAttemptCount]);
 
-  const defaultFixErrorButton = (
+  const nextFixAttempt = Math.min(fixAttemptCount + 1, MAX_FIX_ATTEMPTS);
+  const canRetryFix = fixAttemptCount < MAX_FIX_ATTEMPTS;
+
+  const defaultFixErrorButton = canRetryFix ? (
     <button
       type="button"
       onClick={handleRequestFixError}
@@ -352,9 +482,19 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
     >
       <Wrench className="h-3 w-3" />
-      Fix Error with AI
+      {lastRunWasVerification && fixAttemptCount > 0
+        ? `Still failing — Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
+        : fixAttemptCount > 0
+          ? `Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
+          : "Fix Error with AI"}
     </button>
+  ) : (
+    <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-zinc-900 px-2.5 py-1 text-[11px] text-rose-300">
+      Max fix attempts reached ({MAX_FIX_ATTEMPTS}/{MAX_FIX_ATTEMPTS})
+    </span>
   );
+
+  const pendingDiffFile = pendingDiff ? vfs[pendingDiff.path] : null;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
@@ -379,7 +519,9 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             title={resolvedActivePath ?? undefined}
             className="truncate font-mono text-xs text-zinc-400"
           >
-            {resolvedActivePath ?? "No file open"}
+            {pendingDiff
+              ? `${pendingDiff.path} (diff preview)`
+              : (resolvedActivePath ?? "No file open")}
           </span>
         </div>
 
@@ -477,7 +619,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
                 >
                   <button
                     type="button"
-                    onClick={() => setActivePath(path)}
+                    onClick={() => {
+                      setActivePath(path);
+                      setPendingDiff(null);
+                    }}
                     className="max-w-44 truncate font-mono"
                     title={path}
                   >
@@ -499,12 +644,24 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             })}
           </div>
 
-          {/* Code Editor */}
+          {/* Code Editor or Diff Preview */}
           <div className="relative min-h-0 flex-1">
             {!hydrated ? (
               <div className="flex h-full items-center justify-center bg-[#1e1e1e] text-xs text-zinc-500">
                 Restoring workspace…
               </div>
+            ) : pendingDiff && pendingDiffFile ? (
+              <DiffPreview
+                path={pendingDiff.path}
+                original={pendingDiff.original}
+                modified={pendingDiff.modified}
+                language={pendingDiffFile.language}
+                isRunning={isRunning}
+                fromErrorFix={pendingDiff.fromErrorFix}
+                onAcceptApply={handleAcceptApplyDiff}
+                onAcceptApplyAndRerun={handleAcceptApplyAndRerun}
+                onReject={handleRejectDiff}
+              />
             ) : activeFile ? (
               <CodeEditor file={activeFile} onChange={updateFileContent} />
             ) : (
@@ -540,12 +697,13 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             open={aiOpen}
             onClose={() => setAiOpen(false)}
             activeFile={activeFile}
-            onApplyCode={updateFileContent}
+            onReviewDiff={handleReviewDiff}
             latestRun={{
               result: runResult,
               error: runError,
               filePath: runFilePath,
             }}
+            fixAttemptCount={fixAttemptCount}
             fixRequest={fixRequest}
             onRequestFixError={handleRequestFixError}
           />

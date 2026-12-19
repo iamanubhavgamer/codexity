@@ -13,7 +13,7 @@ import {
   AlertCircle,
   Check,
   Copy,
-  FileCode2,
+  GitCompare,
   Loader2,
   PanelRightClose,
   Send,
@@ -22,8 +22,11 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
+import { parseAiResponse } from "@/lib/ai-response";
 import type { RunResponse } from "@/lib/compilers";
 import type { VfsFile } from "@/types/vfs";
+
+export const MAX_FIX_ATTEMPTS = 3 as const;
 
 type ProviderId = "ollama" | "groq" | "openrouter";
 
@@ -45,6 +48,7 @@ export interface FixRequest {
   id: number;
   file: VfsFile;
   errorContext: AiErrorContext;
+  retryCount: number; // 1..MAX_FIX_ATTEMPTS
 }
 
 interface UiChatMessage {
@@ -52,13 +56,17 @@ interface UiChatMessage {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
+  extractedCode?: string | null;
+  targetFilePath?: string | null;
+  fromErrorFix?: boolean;
+  retryCount?: number;
   error?: boolean;
   providerLabel?: string;
-  appliedBlockIndex?: number | null;
 }
 
 type StreamChunkEvent =
   | { type: "start"; id: string; providerId: ProviderId; model: string }
+  | { type: "thinking"; text: string }
   | { type: "delta"; text: string }
   | { type: "usage"; promptTokens: number; completionTokens: number }
   | { type: "error"; code: string; message: string; retryable: boolean }
@@ -68,12 +76,17 @@ interface AiAssistantPanelProps {
   open: boolean;
   onClose: () => void;
   activeFile: VfsFile | null;
-  onApplyCode: (path: string, content: string) => void;
+  onReviewDiff: (
+    path: string,
+    modifiedCode: string,
+    fromErrorFix?: boolean
+  ) => void;
   latestRun: {
     result: RunResponse | null;
     error: string | null;
     filePath: string | null;
   };
+  fixAttemptCount: number;
   fixRequest: FixRequest | null;
   onRequestFixError: () => void;
 }
@@ -82,50 +95,25 @@ type ContentSegment =
   | { type: "text"; value: string }
   | { type: "code"; language: string; value: string };
 
-function splitThinking(raw: string): { content: string; thinking: string } {
-  const thinkParts: string[] = [];
-  let cleaned = raw.replace(
-    /<think>([\s\S]*?)<\/think>/gi,
-    (_match, inner: string) => {
-      const trimmed = inner.trim();
-      if (trimmed) thinkParts.push(trimmed);
-      return "";
-    }
-  );
-
-  // Hide incomplete <think> block while streaming until closing tag arrives.
-  const openIdx = cleaned.search(/<think>/i);
-  if (openIdx !== -1) {
-    const partial = cleaned.slice(openIdx + 7).trim();
-    if (partial) thinkParts.push(partial);
-    cleaned = cleaned.slice(0, openIdx);
-  }
-
-  return {
-    content: cleaned.trimStart(),
-    thinking: thinkParts.join("\n\n"),
-  };
-}
-
-function parseContentSegments(text: string): ContentSegment[] {
+function parseAnswerSegments(answer: string): ContentSegment[] {
   const segments: ContentSegment[] = [];
-  const fenceRegex = /```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)(?:```|$)/g;
+  const fenceRegex = /```([a-zA-Z0-9_+#.-]*)\r?\n([\s\S]*?)(?:```|$)/g;
   let lastIndex = 0;
 
-  for (const match of text.matchAll(fenceRegex)) {
+  for (const match of answer.matchAll(fenceRegex)) {
     const start = match.index ?? 0;
     if (start > lastIndex) {
-      const prose = text.slice(lastIndex, start).trim();
+      const prose = answer.slice(lastIndex, start).trim();
       if (prose) segments.push({ type: "text", value: prose });
     }
     const language = (match[1] || "plaintext").trim();
-    const code = match[2].replace(/\n$/, "");
+    const code = match[2].replace(/\r?\n$/, "");
     segments.push({ type: "code", language, value: code });
     lastIndex = start + match[0].length;
   }
 
-  if (lastIndex < text.length) {
-    const tail = text.slice(lastIndex).trim();
+  if (lastIndex < answer.length) {
+    const tail = answer.slice(lastIndex).trim();
     if (tail) segments.push({ type: "text", value: tail });
   }
 
@@ -136,8 +124,9 @@ export function AiAssistantPanel({
   open,
   onClose,
   activeFile,
-  onApplyCode,
+  onReviewDiff,
   latestRun,
+  fixAttemptCount,
   fixRequest,
   onRequestFixError,
 }: AiAssistantPanelProps) {
@@ -226,6 +215,7 @@ export function AiAssistantPanel({
       options?: {
         errorContext?: AiErrorContext;
         fileOverride?: VfsFile | null;
+        retryCount?: number;
       }
     ) => {
       const trimmed = userText.trim();
@@ -235,6 +225,7 @@ export function AiAssistantPanel({
         options?.fileOverride !== undefined
           ? options.fileOverride
           : activeFileRef.current;
+      const fromErrorFix = Boolean(options?.errorContext);
 
       const userId = nextIdRef.current++;
       const assistantId = nextIdRef.current++;
@@ -248,11 +239,22 @@ export function AiAssistantPanel({
 
       setMessages((prev) => [
         ...prev,
-        { id: userId, role: "user", content: trimmed },
+        {
+          id: userId,
+          role: "user",
+          content: trimmed,
+          fromErrorFix,
+          retryCount: options?.retryCount,
+        },
         {
           id: assistantId,
           role: "assistant",
           content: "",
+          thinking: "",
+          extractedCode: null,
+          targetFilePath: fileForRequest?.path ?? null,
+          fromErrorFix,
+          retryCount: options?.retryCount,
           providerLabel: `${selectedProvider} · ${activeModel}`,
         },
       ]);
@@ -312,7 +314,8 @@ export function AiAssistantPanel({
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
-          let accumulated = "";
+          let rawContent = "";
+          let rawThinking = "";
 
           while (true) {
             const { value, done } = await reader.read();
@@ -338,13 +341,31 @@ export function AiAssistantPanel({
               if (chunk.type === "start") {
                 const label = `${chunk.providerId} · ${chunk.model}`;
                 updateAssistant((msg) => ({ ...msg, providerLabel: label }));
-              } else if (chunk.type === "delta") {
-                accumulated += chunk.text;
-                const parsed = splitThinking(accumulated);
+              } else if (chunk.type === "thinking") {
+                rawThinking += chunk.text;
+                const parsed = parseAiResponse(
+                  rawContent,
+                  rawThinking,
+                  fileForRequest?.language
+                );
                 updateAssistant((msg) => ({
                   ...msg,
-                  content: parsed.content,
+                  content: parsed.answer,
                   thinking: parsed.thinking || undefined,
+                  extractedCode: parsed.extractedCode,
+                }));
+              } else if (chunk.type === "delta") {
+                rawContent += chunk.text;
+                const parsed = parseAiResponse(
+                  rawContent,
+                  rawThinking,
+                  fileForRequest?.language
+                );
+                updateAssistant((msg) => ({
+                  ...msg,
+                  content: parsed.answer,
+                  thinking: parsed.thinking || undefined,
+                  extractedCode: parsed.extractedCode,
                 }));
               } else if (chunk.type === "error") {
                 updateAssistant((msg) => ({
@@ -358,19 +379,32 @@ export function AiAssistantPanel({
             }
           }
         } else {
-          // Clean JSON fallback
+          // Normalized JSON contract: { answer, thinking, extractedCode, provider, model }
           const data = (await response.json()) as {
             provider?: ProviderId;
             model?: string;
+            answer?: string;
             content?: string;
             thinking?: string;
+            extractedCode?: string | null;
           };
-          const rawContent = typeof data.content === "string" ? data.content : "";
-          const parsed = splitThinking(rawContent);
+          const parsed = parseAiResponse(
+            typeof data.answer === "string"
+              ? data.answer
+              : typeof data.content === "string"
+                ? data.content
+                : "",
+            data.thinking,
+            fileForRequest?.language
+          );
           updateAssistant((msg) => ({
             ...msg,
-            content: parsed.content,
-            thinking: data.thinking || parsed.thinking || undefined,
+            content: parsed.answer,
+            thinking: parsed.thinking || undefined,
+            extractedCode:
+              typeof data.extractedCode === "string"
+                ? data.extractedCode
+                : parsed.extractedCode,
             providerLabel:
               data.provider && data.model
                 ? `${data.provider} · ${data.model}`
@@ -411,10 +445,11 @@ export function AiAssistantPanel({
           ? `exit code ${fixRequest.errorContext.exitCode}`
           : fixRequest.errorContext.status || "execution error";
       void sendMessage(
-        `Fix the ${summary} in \`${fixRequest.file.path}\` and return the complete corrected file.`,
+        `Fix the ${summary} in \`${fixRequest.file.path}\` (attempt ${fixRequest.retryCount}/${MAX_FIX_ATTEMPTS}) and return the complete corrected file.`,
         {
           errorContext: fixRequest.errorContext,
           fileOverride: fixRequest.file,
+          retryCount: fixRequest.retryCount,
         }
       );
     });
@@ -456,21 +491,17 @@ export function AiAssistantPanel({
     try {
       await navigator.clipboard.writeText(code);
       setCopiedKey(key);
-      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1500);
+      setTimeout(
+        () => setCopiedKey((curr) => (curr === key ? null : curr)),
+        1500
+      );
     } catch {
       // Ignore clipboard failures in restricted contexts.
     }
   };
 
-  const handleApply = (msgId: number, blockIndex: number, code: string) => {
-    if (!activeFile || activeFile.readOnly) return;
-    onApplyCode(activeFile.path, code);
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.id === msgId ? { ...m, appliedBlockIndex: blockIndex } : m
-      )
-    );
-  };
+  const nextFixAttempt = Math.min(fixAttemptCount + 1, MAX_FIX_ATTEMPTS);
+  const canRetryFix = hasRunError && fixAttemptCount < MAX_FIX_ATTEMPTS;
 
   return (
     <aside
@@ -557,14 +588,19 @@ export function AiAssistantPanel({
               , request refactors, or diagnose errors.
             </p>
             <p className="text-[11px] text-zinc-600">
-              Responses include one-click Apply to Active File.
+              Suggested edits open in Monaco Diff Preview before applying.
             </p>
           </div>
         ) : (
           messages.map((msg) => {
             if (msg.role === "user") {
               return (
-                <div key={msg.id} className="flex justify-end">
+                <div key={msg.id} className="flex flex-col items-end gap-1">
+                  {msg.retryCount && (
+                    <span className="rounded-full border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 font-mono text-[9px] text-rose-200">
+                      Fix attempt {msg.retryCount}/{MAX_FIX_ATTEMPTS}
+                    </span>
+                  )}
                   <div className="max-w-[90%] whitespace-pre-wrap break-words rounded-lg bg-blue-600/20 px-3 py-2 text-zinc-100 ring-1 ring-blue-500/30">
                     {msg.content}
                   </div>
@@ -572,7 +608,12 @@ export function AiAssistantPanel({
               );
             }
 
-            const segments = parseContentSegments(msg.content);
+            const segments = parseAnswerSegments(msg.content);
+            const targetPath = msg.targetFilePath ?? activeFile?.path ?? null;
+            const canReviewPrimary =
+              Boolean(msg.extractedCode) &&
+              Boolean(targetPath) &&
+              !isStreaming;
             let codeBlockIdx = -1;
 
             return (
@@ -584,12 +625,20 @@ export function AiAssistantPanel({
                     : "border-zinc-800 bg-zinc-900/60 text-zinc-200"
                 }`}
               >
-                {msg.thinking && (
-                  <details className="rounded border border-zinc-800/80 bg-zinc-950/60 px-2 py-1 text-[11px] text-zinc-400">
+                {msg.retryCount && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-mono text-[9px] text-rose-300">
+                      Fix attempt {msg.retryCount}/{MAX_FIX_ATTEMPTS}
+                    </span>
+                  </div>
+                )}
+
+                {msg.thinking && msg.thinking.trim().length > 0 && (
+                  <details className="rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1 text-[11px] text-zinc-400">
                     <summary className="cursor-pointer select-none font-medium text-zinc-500 hover:text-zinc-300">
                       Reasoning
                     </summary>
-                    <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-zinc-500">
+                    <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-zinc-500">
                       {msg.thinking}
                     </pre>
                   </details>
@@ -607,7 +656,9 @@ export function AiAssistantPanel({
                 {!msg.error && segments.length === 0 && isStreaming && (
                   <div className="flex items-center gap-2 text-zinc-400">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
-                    <span>Thinking…</span>
+                    <span>
+                      {msg.thinking ? "Drafting reply…" : "Thinking…"}
+                    </span>
                   </div>
                 )}
 
@@ -625,9 +676,7 @@ export function AiAssistantPanel({
                     }
 
                     codeBlockIdx += 1;
-                    const thisBlockIndex = codeBlockIdx;
-                    const copyKey = `${msg.id}-${thisBlockIndex}`;
-                    const isApplied = msg.appliedBlockIndex === thisBlockIndex;
+                    const copyKey = `${msg.id}-${codeBlockIdx}`;
 
                     return (
                       <div
@@ -641,7 +690,9 @@ export function AiAssistantPanel({
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              onClick={() => void handleCopyCode(copyKey, seg.value)}
+                              onClick={() =>
+                                void handleCopyCode(copyKey, seg.value)
+                              }
                               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
                             >
                               {copiedKey === copyKey ? (
@@ -658,32 +709,24 @@ export function AiAssistantPanel({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                handleApply(msg.id, thisBlockIndex, seg.value)
-                              }
-                              disabled={!activeFile || Boolean(activeFile.readOnly)}
+                              onClick={() => {
+                                if (!targetPath) return;
+                                onReviewDiff(
+                                  targetPath,
+                                  seg.value,
+                                  msg.fromErrorFix
+                                );
+                              }}
+                              disabled={!targetPath}
                               title={
-                                activeFile
-                                  ? `Apply code to ${activeFile.path}`
-                                  : "Open a file to apply code"
+                                targetPath
+                                  ? `Review diff against ${targetPath}`
+                                  : "Open a file to review diff"
                               }
-                              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                                isApplied
-                                  ? "bg-emerald-600/20 text-emerald-300"
-                                  : "bg-blue-600/20 text-blue-300 hover:bg-blue-600/35"
-                              }`}
+                              className="inline-flex items-center gap-1 rounded bg-blue-600/20 px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition-colors hover:bg-blue-600/35 disabled:cursor-not-allowed disabled:opacity-50"
                             >
-                              {isApplied ? (
-                                <>
-                                  <Check className="h-3 w-3" />
-                                  Applied
-                                </>
-                              ) : (
-                                <>
-                                  <FileCode2 className="h-3 w-3" />
-                                  Apply to Active File
-                                </>
-                              )}
+                              <GitCompare className="h-3 w-3" />
+                              Review Diff
                             </button>
                           </div>
                         </div>
@@ -693,6 +736,23 @@ export function AiAssistantPanel({
                       </div>
                     );
                   })}
+
+                {!msg.error && canReviewPrimary && msg.extractedCode && targetPath && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onReviewDiff(
+                        targetPath,
+                        msg.extractedCode ?? "",
+                        msg.fromErrorFix
+                      )
+                    }
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1.5 text-[11px] font-medium text-blue-200 transition-colors hover:bg-blue-600/35"
+                  >
+                    <GitCompare className="h-3.5 w-3.5" />
+                    Review Diff in Editor ({targetPath})
+                  </button>
+                )}
 
                 {msg.providerLabel && (
                   <div className="pt-0.5 text-right font-mono text-[9px] text-zinc-600">
@@ -709,15 +769,24 @@ export function AiAssistantPanel({
       {/* Fix Error Banner */}
       {hasRunError && (
         <div className="border-t border-rose-500/30 bg-rose-950/25 px-3 py-2">
-          <button
-            type="button"
-            onClick={onRequestFixError}
-            disabled={isStreaming || !activeFile}
-            className="flex w-full items-center justify-center gap-1.5 rounded-md bg-rose-600/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <Wrench className="h-3.5 w-3.5" />
-            Fix Error with AI
-          </button>
+          {canRetryFix ? (
+            <button
+              type="button"
+              onClick={onRequestFixError}
+              disabled={isStreaming || !activeFile}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md bg-rose-600/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              {fixAttemptCount > 0
+                ? `Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
+                : `Fix Error with AI (Attempt 1/${MAX_FIX_ATTEMPTS})`}
+            </button>
+          ) : (
+            <div className="flex items-center justify-center gap-1.5 rounded-md border border-rose-500/30 bg-zinc-900/80 px-3 py-1.5 text-[11px] text-rose-300">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              Max fix attempts reached ({MAX_FIX_ATTEMPTS}/{MAX_FIX_ATTEMPTS})
+            </div>
+          )}
         </div>
       )}
 

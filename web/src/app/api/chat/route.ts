@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { parseAiResponse } from "@/lib/ai-response";
 import {
   ModelRouterError,
   getAvailableProviders,
@@ -299,7 +300,22 @@ export async function POST(request: Request) {
       systemPrompt,
       signal: request.signal,
     });
-    return NextResponse.json(result, { status: 200 });
+    const parsed = parseAiResponse(
+      result.content,
+      result.thinking,
+      activeFile?.language
+    );
+    return NextResponse.json(
+      {
+        answer: parsed.answer,
+        thinking: parsed.thinking,
+        extractedCode: parsed.extractedCode,
+        provider: result.provider,
+        model: result.model,
+        ...(result.usage ? { usage: result.usage } : {}),
+      },
+      { status: 200 }
+    );
   } catch (err) {
     if (err instanceof ModelRouterError) {
       return NextResponse.json(
