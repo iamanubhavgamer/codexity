@@ -18,6 +18,7 @@ import {
   Cpu,
   Layers,
   Loader2,
+  Network,
   Play,
   RotateCcw,
   Sparkles,
@@ -32,6 +33,7 @@ import {
 } from "@/components/AiAssistantPanel";
 import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
 import { FileExplorer } from "@/components/FileExplorer";
+import type { ProposedFileChange } from "@/lib/ai-response";
 import {
   RUN_LIMITS,
   getExecutionMode,
@@ -55,6 +57,7 @@ import {
 } from "@/lib/webcontainer";
 import {
   detectLanguage,
+  languageFromPath,
   type VfsFile,
   type VfsMap,
   type VfsPath,
@@ -78,12 +81,23 @@ const DiffPreview = dynamic(() => import("@/components/DiffPreview"), {
   ),
 });
 
-type PythonRuntimeMode = "pyodide" | "cloud";
+const DiagramPanel = dynamic(() => import("@/components/DiagramPanel"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex h-full w-full items-center justify-center bg-[#16161a] text-xs text-zinc-500">
+      Loading diagram view…
+    </div>
+  ),
+});
 
-interface PendingDiff {
+type PythonRuntimeMode = "pyodide" | "cloud";
+type CenterView = "code" | "diagram";
+
+interface PendingDiffItem {
   path: VfsPath;
   original: string;
   modified: string;
+  isNewFile: boolean;
   fromErrorFix?: boolean;
 }
 
@@ -162,6 +176,8 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     createFile,
     updateFileContent,
     deleteFile,
+    upsertFile,
+    applyFiles,
     replaceVfs,
     resetVfs,
   } = useVfs();
@@ -190,7 +206,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     null
   );
   const [aiOpen, setAiOpen] = useState(true);
-  const [pendingDiff, setPendingDiff] = useState<PendingDiff | null>(null);
+  const [centerView, setCenterView] = useState<CenterView>("code");
+  const [diagramSource, setDiagramSource] = useState("");
+  const [diffQueue, setDiffQueue] = useState<PendingDiffItem[]>([]);
+  const [diffIndex, setDiffIndex] = useState(0);
   const [fixAttemptCount, setFixAttemptCount] = useState(0);
   const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
@@ -281,7 +300,9 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const handleSelectFile = useCallback((path: VfsPath) => {
     setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
     setActivePath(path);
-    setPendingDiff(null);
+    setCenterView("code");
+    setDiffQueue([]);
+    setDiffIndex(0);
   }, []);
 
   const handleCreateFile = useCallback(
@@ -292,7 +313,9 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           prev.includes(result.path) ? prev : [...prev, result.path]
         );
         setActivePath(result.path);
-        setPendingDiff(null);
+        setCenterView("code");
+        setDiffQueue([]);
+        setDiffIndex(0);
       }
       return result;
     },
@@ -310,7 +333,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         return;
       }
 
-      setPendingDiff((curr) => (curr?.path === path ? null : curr));
+      setDiffQueue((prev) => {
+        const next = prev.filter((item) => item.path !== path);
+        setDiffIndex((currIdx) => Math.min(currIdx, Math.max(0, next.length - 1)));
+        return next;
+      });
       setOpenTabs((prev) => {
         const index = prev.indexOf(path);
         const nextTabs = prev.filter((item) => item !== path);
@@ -326,7 +353,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   );
 
   const handleCloseTab = useCallback((path: VfsPath) => {
-    setPendingDiff((curr) => (curr?.path === path ? null : curr));
+    setDiffQueue((prev) => {
+      const next = prev.filter((item) => item.path !== path);
+      setDiffIndex((currIdx) => Math.min(currIdx, Math.max(0, next.length - 1)));
+      return next;
+    });
     setOpenTabs((prev) => {
       const index = prev.indexOf(path);
       const nextTabs = prev.filter((item) => item !== path);
@@ -616,7 +647,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       );
       setOpenTabs(sortedTabs);
       setActivePath(template.activeFile);
-      setPendingDiff(null);
+      setCenterView("code");
+      setDiagramSource("");
+      setDiffQueue([]);
+      setDiffIndex(0);
       setRunResult(null);
       setRunError(null);
       setRunFilePath(null);
@@ -643,7 +677,10 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     resetVfs();
     setOpenTabs(INITIAL_OPEN_TABS);
     setActivePath(DEFAULT_ACTIVE_FILE);
-    setPendingDiff(null);
+    setCenterView("code");
+    setDiagramSource("");
+    setDiffQueue([]);
+    setDiffIndex(0);
     setRunResult(null);
     setRunError(null);
     setRunFilePath(null);
@@ -670,58 +707,163 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     setLastRunWasVerification(false);
   }, [clearStreamLog]);
 
+  const activeDiff = diffQueue[diffIndex] ?? null;
+
+  const handleOpenDiagram = useCallback((mermaidCode: string) => {
+    setDiagramSource(mermaidCode);
+    setCenterView("diagram");
+  }, []);
+
   const handleReviewDiff = useCallback(
     (path: string, modifiedCode: string, fromErrorFix?: boolean) => {
-      const target = vfs[path];
-      if (!target) return;
-      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
-      setActivePath(path);
-      setPendingDiff({
-        path,
-        original: target.content,
-        modified: modifiedCode,
-        fromErrorFix,
+      const existing = vfs[path];
+      setCenterView("code");
+      setDiffQueue([
+        {
+          path,
+          original: existing?.content ?? "",
+          modified: modifiedCode,
+          isNewFile: !existing,
+          fromErrorFix,
+        },
+      ]);
+      setDiffIndex(0);
+    },
+    [vfs]
+  );
+
+  const handleReviewProposedFiles = useCallback(
+    (files: ProposedFileChange[], startIndex = 0) => {
+      if (files.length === 0) return;
+      const queue: PendingDiffItem[] = files.map((file) => {
+        const existing = vfs[file.path];
+        return {
+          path: file.path,
+          original: existing?.content ?? "",
+          modified: file.content,
+          isNewFile: !existing,
+          fromErrorFix: false,
+        };
       });
+      setCenterView("code");
+      setDiffQueue(queue);
+      setDiffIndex(Math.min(Math.max(0, startIndex), queue.length - 1));
     },
     [vfs]
   );
 
   const handleRejectDiff = useCallback(() => {
-    setPendingDiff(null);
-  }, []);
+    setDiffQueue((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((_, idx) => idx !== diffIndex);
+      setDiffIndex((curr) => Math.min(curr, Math.max(0, next.length - 1)));
+      return next;
+    });
+  }, [diffIndex]);
 
   const handleAcceptApplyDiff = useCallback(() => {
-    if (!pendingDiff) return;
-    const { path, modified } = pendingDiff;
-    handleEditorChange(path, modified);
-    setActivePath(path);
-    setPendingDiff(null);
-  }, [pendingDiff, handleEditorChange]);
-
-  const handleAcceptApplyAndRerun = useCallback(() => {
-    if (!pendingDiff) return;
-    const { path, modified, fromErrorFix } = pendingDiff;
-    const existing = vfs[path];
-    if (!existing) {
-      setPendingDiff(null);
+    if (!activeDiff) return;
+    const { path, modified } = activeDiff;
+    const result = upsertFile(path, modified);
+    if (!result.ok) {
+      setConsoleOpen(true);
+      setConsoleTab("output");
+      setRunError(result.error);
       return;
     }
 
-    const updatedFile: VfsFile = {
-      ...existing,
-      content: modified,
-      version: existing.version + 1,
-      updatedAt: Date.now(),
-    };
-    const nextSnapshot: VfsMap = { ...vfs, [path]: updatedFile };
+    if (isServerRunning) {
+      void syncFileToWebContainer(result.path, modified).catch(() => {});
+    }
 
-    handleEditorChange(path, modified);
-    setActivePath(path);
-    setPendingDiff(null);
+    setOpenTabs((prev) =>
+      prev.includes(result.path) ? prev : [...prev, result.path]
+    );
+    setActivePath(result.path);
+
+    setDiffQueue((prev) => {
+      const next = prev.filter((_, idx) => idx !== diffIndex);
+      setDiffIndex((curr) => Math.min(curr, Math.max(0, next.length - 1)));
+      return next;
+    });
+  }, [activeDiff, upsertFile, isServerRunning, diffIndex]);
+
+  const handleAcceptAllDiffs = useCallback(() => {
+    if (diffQueue.length === 0) return;
+    const { applied, errors } = applyFiles(
+      diffQueue.map((item) => ({ path: item.path, content: item.modified }))
+    );
+
+    if (errors.length > 0) {
+      setConsoleOpen(true);
+      setConsoleTab("output");
+      setRunError(errors.join("\n"));
+    }
+
+    if (applied.length > 0) {
+      if (isServerRunning) {
+        for (const item of diffQueue) {
+          if (applied.includes(item.path)) {
+            void syncFileToWebContainer(item.path, item.modified).catch(() => {});
+          }
+        }
+      }
+      setOpenTabs((prev) => {
+        const next = [...prev];
+        for (const path of applied) {
+          if (!next.includes(path)) next.push(path);
+        }
+        return next;
+      });
+      setActivePath(applied[0]);
+    }
+
+    setDiffQueue([]);
+    setDiffIndex(0);
+  }, [diffQueue, applyFiles, isServerRunning]);
+
+  const handleAcceptApplyAndRerun = useCallback(() => {
+    if (!activeDiff) return;
+    const { path, modified, fromErrorFix } = activeDiff;
+    const result = upsertFile(path, modified);
+    if (!result.ok) {
+      setConsoleOpen(true);
+      setConsoleTab("output");
+      setRunError(result.error);
+      return;
+    }
+
+    const existing = vfs[result.path];
+    const updatedFile: VfsFile = existing
+      ? {
+          ...existing,
+          content: modified,
+          version: existing.version + 1,
+          updatedAt: Date.now(),
+        }
+      : {
+          path: result.path,
+          content: modified,
+          language: languageFromPath(result.path),
+          version: 1,
+          updatedAt: Date.now(),
+        };
+    const nextSnapshot: VfsMap = { ...vfs, [result.path]: updatedFile };
+
+    if (isServerRunning) {
+      void syncFileToWebContainer(result.path, modified).catch(() => {});
+    }
+
+    setOpenTabs((prev) =>
+      prev.includes(result.path) ? prev : [...prev, result.path]
+    );
+    setActivePath(result.path);
+    setDiffQueue([]);
+    setDiffIndex(0);
     void executeFile(updatedFile, nextSnapshot, {
       isVerification: Boolean(fromErrorFix),
     });
-  }, [pendingDiff, vfs, handleEditorChange, executeFile]);
+  }, [activeDiff, vfs, upsertFile, isServerRunning, executeFile]);
 
   const handleRequestFixError = useCallback(() => {
     if (!runError && (!runResult || runResult.exitCode === 0)) return;
@@ -769,7 +911,6 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     </span>
   );
 
-  const pendingDiffFile = pendingDiff ? vfs[pendingDiff.path] : null;
   const showStopButton =
     (isRunning &&
       (activeRuntime === "pyodide" || activeRuntime === "webcontainer")) ||
@@ -795,9 +936,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             title={resolvedActivePath ?? undefined}
             className="truncate font-mono text-xs text-zinc-400"
           >
-            {pendingDiff
-              ? `${pendingDiff.path} (diff preview)`
-              : (resolvedActivePath ?? "No file open")}
+            {centerView === "diagram"
+              ? "Architecture Diagram"
+              : activeDiff
+                ? `${activeDiff.path} (diff preview)`
+                : (resolvedActivePath ?? "No file open")}
           </span>
         </div>
 
@@ -974,67 +1117,118 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         />
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#1e1e1e]">
-          {/* Open-File Tabs */}
-          <div
-            role="tablist"
-            aria-label="Open files"
-            className="flex h-10 shrink-0 items-end overflow-x-auto border-b border-zinc-800 bg-zinc-950"
-          >
-            {validOpenTabs.map((path) => {
-              const isActive = path === resolvedActivePath;
-              return (
-                <div
-                  key={path}
-                  role="tab"
-                  aria-selected={isActive}
-                  className={`group flex h-full shrink-0 items-center gap-1.5 border-r border-zinc-800/80 px-3 text-xs transition-colors ${
-                    isActive
-                      ? "border-t-2 border-t-blue-500 bg-[#1e1e1e] text-zinc-100"
-                      : "border-t-2 border-t-transparent bg-zinc-950 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActivePath(path);
-                      setPendingDiff(null);
-                    }}
-                    className="max-w-44 truncate font-mono"
-                    title={path}
+          {/* Open-File Tabs + Main View Toggle (Code | Diagram) */}
+          <div className="flex h-10 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950">
+            <div
+              role="tablist"
+              aria-label="Open files"
+              className="flex h-full min-w-0 flex-1 items-end overflow-x-auto"
+            >
+              {validOpenTabs.map((path) => {
+                const isActive =
+                  centerView === "code" && path === resolvedActivePath;
+                return (
+                  <div
+                    key={path}
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`group flex h-full shrink-0 items-center gap-1.5 border-r border-zinc-800/80 px-3 text-xs transition-colors ${
+                      isActive
+                        ? "border-t-2 border-t-blue-500 bg-[#1e1e1e] text-zinc-100"
+                        : "border-t-2 border-t-transparent bg-zinc-950 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                    }`}
                   >
-                    {path}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleCloseTab(path);
-                    }}
-                    aria-label={`Close ${path}`}
-                    className="rounded p-0.5 text-zinc-500 transition-colors hover:bg-zinc-700/70 hover:text-zinc-100"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              );
-            })}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActivePath(path);
+                        setCenterView("code");
+                        setDiffQueue([]);
+                        setDiffIndex(0);
+                      }}
+                      className="max-w-44 truncate font-mono"
+                      title={path}
+                    >
+                      {path}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleCloseTab(path);
+                      }}
+                      aria-label={`Close ${path}`}
+                      className="rounded p-0.5 text-zinc-500 transition-colors hover:bg-zinc-700/70 hover:text-zinc-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div
+              role="group"
+              aria-label="Center workspace view"
+              className="mx-2 flex shrink-0 items-center rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => setCenterView("code")}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                  centerView === "code"
+                    ? "bg-zinc-700 font-medium text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Code2 className="h-3 w-3" />
+                Code
+              </button>
+              <button
+                type="button"
+                onClick={() => setCenterView("diagram")}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                  centerView === "diagram"
+                    ? "bg-violet-600/30 font-medium text-violet-200"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Network className="h-3 w-3" />
+                Diagram
+              </button>
+            </div>
           </div>
 
-          {/* Code Editor or Diff Preview */}
+          {/* Code Editor, Diff Preview Queue, or Architecture Diagram */}
           <div className="relative min-h-0 flex-1">
             {!hydrated ? (
               <div className="flex h-full items-center justify-center bg-[#1e1e1e] text-xs text-zinc-500">
                 Restoring workspace…
               </div>
-            ) : pendingDiff && pendingDiffFile ? (
+            ) : centerView === "diagram" ? (
+              <DiagramPanel
+                source={diagramSource}
+                onSourceChange={setDiagramSource}
+                vfs={vfs}
+                activeFile={activeFile}
+              />
+            ) : activeDiff ? (
               <DiffPreview
-                path={pendingDiff.path}
-                original={pendingDiff.original}
-                modified={pendingDiff.modified}
-                language={pendingDiffFile.language}
+                path={activeDiff.path}
+                original={activeDiff.original}
+                modified={activeDiff.modified}
+                language={detectLanguage(activeDiff.path)}
                 isRunning={isRunning}
-                fromErrorFix={pendingDiff.fromErrorFix}
+                isNewFile={activeDiff.isNewFile}
+                fromErrorFix={activeDiff.fromErrorFix}
+                queueIndex={diffIndex}
+                queueTotal={diffQueue.length}
+                onPrev={() => setDiffIndex((idx) => Math.max(0, idx - 1))}
+                onNext={() =>
+                  setDiffIndex((idx) => Math.min(diffQueue.length - 1, idx + 1))
+                }
                 onAcceptApply={handleAcceptApplyDiff}
+                onAcceptAll={handleAcceptAllDiffs}
                 onAcceptApplyAndRerun={handleAcceptApplyAndRerun}
                 onReject={handleRejectDiff}
               />
@@ -1077,8 +1271,11 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
           <AiAssistantPanel
             open={aiOpen}
             onClose={() => setAiOpen(false)}
+            vfs={vfs}
             activeFile={activeFile}
             onReviewDiff={handleReviewDiff}
+            onReviewProposedFiles={handleReviewProposedFiles}
+            onOpenDiagram={handleOpenDiagram}
             latestRun={{
               result: runResult,
               error: runError,

@@ -11,10 +11,15 @@ import {
 } from "react";
 import {
   AlertCircle,
+  Boxes,
   Check,
   Copy,
+  FilePlus2,
+  FilePenLine,
   GitCompare,
   Loader2,
+  MessageSquare,
+  Network,
   PanelRightClose,
   Send,
   Sparkles,
@@ -22,13 +27,14 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import { parseAiResponse } from "@/lib/ai-response";
+import { parseAiResponse, type ProposedFileChange } from "@/lib/ai-response";
 import type { RunResponse } from "@/lib/compilers";
-import type { VfsFile } from "@/types/vfs";
+import type { VfsFile, VfsMap } from "@/types/vfs";
 
 export const MAX_FIX_ATTEMPTS = 3 as const;
 
 type ProviderId = "ollama" | "groq" | "openrouter";
+type AssistantMode = "chat" | "architect";
 
 interface ProviderMeta {
   id: ProviderId;
@@ -56,7 +62,10 @@ interface UiChatMessage {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
+  mode?: AssistantMode;
   extractedCode?: string | null;
+  proposedFiles?: ProposedFileChange[];
+  mermaidCode?: string | null;
   targetFilePath?: string | null;
   fromErrorFix?: boolean;
   retryCount?: number;
@@ -75,12 +84,18 @@ type StreamChunkEvent =
 interface AiAssistantPanelProps {
   open: boolean;
   onClose: () => void;
+  vfs: VfsMap;
   activeFile: VfsFile | null;
   onReviewDiff: (
     path: string,
     modifiedCode: string,
     fromErrorFix?: boolean
   ) => void;
+  onReviewProposedFiles: (
+    files: ProposedFileChange[],
+    startIndex?: number
+  ) => void;
+  onOpenDiagram: (mermaidCode: string) => void;
   latestRun: {
     result: RunResponse | null;
     error: string | null;
@@ -97,7 +112,7 @@ type ContentSegment =
 
 function parseAnswerSegments(answer: string): ContentSegment[] {
   const segments: ContentSegment[] = [];
-  const fenceRegex = /```([a-zA-Z0-9_+#.-]*)\r?\n([\s\S]*?)(?:```|$)/g;
+  const fenceRegex = /```([a-zA-Z0-9_+#.-]*)[^\r\n]*\r?\n([\s\S]*?)(?:```|$)/g;
   let lastIndex = 0;
 
   for (const match of answer.matchAll(fenceRegex)) {
@@ -123,8 +138,11 @@ function parseAnswerSegments(answer: string): ContentSegment[] {
 export function AiAssistantPanel({
   open,
   onClose,
+  vfs,
   activeFile,
   onReviewDiff,
+  onReviewProposedFiles,
+  onOpenDiagram,
   latestRun,
   fixAttemptCount,
   fixRequest,
@@ -132,6 +150,7 @@ export function AiAssistantPanel({
 }: AiAssistantPanelProps) {
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [prompt, setPrompt] = useState("");
+  const [mode, setMode] = useState<AssistantMode>("chat");
   const [isStreaming, setIsStreaming] = useState(false);
   const [providers, setProviders] = useState<ProviderMeta[]>([
     {
@@ -151,6 +170,7 @@ export function AiAssistantPanel({
   const lastFixIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const activeFileRef = useRef<VfsFile | null>(activeFile);
+  const vfsRef = useRef<VfsMap>(vfs);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -159,6 +179,10 @@ export function AiAssistantPanel({
   useEffect(() => {
     activeFileRef.current = activeFile;
   }, [activeFile]);
+
+  useEffect(() => {
+    vfsRef.current = vfs;
+  }, [vfs]);
 
   // Discover default provider/model and which cloud keys are configured.
   useEffect(() => {
@@ -216,6 +240,7 @@ export function AiAssistantPanel({
         errorContext?: AiErrorContext;
         fileOverride?: VfsFile | null;
         retryCount?: number;
+        modeOverride?: AssistantMode;
       }
     ) => {
       const trimmed = userText.trim();
@@ -226,6 +251,9 @@ export function AiAssistantPanel({
           ? options.fileOverride
           : activeFileRef.current;
       const fromErrorFix = Boolean(options?.errorContext);
+      const effectiveMode: AssistantMode = fromErrorFix
+        ? "chat"
+        : (options?.modeOverride ?? mode);
 
       const userId = nextIdRef.current++;
       const assistantId = nextIdRef.current++;
@@ -237,12 +265,19 @@ export function AiAssistantPanel({
         { role: "user" as const, content: trimmed },
       ];
 
+      const vfsFilesPayload = Object.values(vfsRef.current).map((file) => ({
+        path: file.path,
+        language: file.language,
+        content: file.content,
+      }));
+
       setMessages((prev) => [
         ...prev,
         {
           id: userId,
           role: "user",
           content: trimmed,
+          mode: effectiveMode,
           fromErrorFix,
           retryCount: options?.retryCount,
         },
@@ -251,7 +286,10 @@ export function AiAssistantPanel({
           role: "assistant",
           content: "",
           thinking: "",
+          mode: effectiveMode,
           extractedCode: null,
+          proposedFiles: [],
+          mermaidCode: null,
           targetFilePath: fileForRequest?.path ?? null,
           fromErrorFix,
           retryCount: options?.retryCount,
@@ -280,6 +318,7 @@ export function AiAssistantPanel({
             messages: historyPayload,
             provider: selectedProvider,
             model: activeModel,
+            mode: effectiveMode,
             stream: true,
             activeFile: fileForRequest
               ? {
@@ -288,6 +327,7 @@ export function AiAssistantPanel({
                   content: fileForRequest.content,
                 }
               : undefined,
+            vfsFiles: vfsFilesPayload,
             errorContext: options?.errorContext,
           }),
         });
@@ -353,6 +393,8 @@ export function AiAssistantPanel({
                   content: parsed.answer,
                   thinking: parsed.thinking || undefined,
                   extractedCode: parsed.extractedCode,
+                  proposedFiles: parsed.proposedFiles,
+                  mermaidCode: parsed.mermaidCode,
                 }));
               } else if (chunk.type === "delta") {
                 rawContent += chunk.text;
@@ -366,6 +408,8 @@ export function AiAssistantPanel({
                   content: parsed.answer,
                   thinking: parsed.thinking || undefined,
                   extractedCode: parsed.extractedCode,
+                  proposedFiles: parsed.proposedFiles,
+                  mermaidCode: parsed.mermaidCode,
                 }));
               } else if (chunk.type === "error") {
                 updateAssistant((msg) => ({
@@ -379,7 +423,6 @@ export function AiAssistantPanel({
             }
           }
         } else {
-          // Normalized JSON contract: { answer, thinking, extractedCode, provider, model }
           const data = (await response.json()) as {
             provider?: ProviderId;
             model?: string;
@@ -387,6 +430,8 @@ export function AiAssistantPanel({
             content?: string;
             thinking?: string;
             extractedCode?: string | null;
+            proposedFiles?: ProposedFileChange[];
+            mermaidCode?: string | null;
           };
           const parsed = parseAiResponse(
             typeof data.answer === "string"
@@ -405,6 +450,14 @@ export function AiAssistantPanel({
               typeof data.extractedCode === "string"
                 ? data.extractedCode
                 : parsed.extractedCode,
+            proposedFiles:
+              Array.isArray(data.proposedFiles) && data.proposedFiles.length > 0
+                ? data.proposedFiles
+                : parsed.proposedFiles,
+            mermaidCode:
+              typeof data.mermaidCode === "string" && data.mermaidCode.trim()
+                ? data.mermaidCode.trim()
+                : parsed.mermaidCode,
             providerLabel:
               data.provider && data.model
                 ? `${data.provider} · ${data.model}`
@@ -429,7 +482,7 @@ export function AiAssistantPanel({
         setIsStreaming(false);
       }
     },
-    [selectedProvider, activeModel]
+    [selectedProvider, activeModel, mode]
   );
 
   // Trigger Fix Error requests initiated from Workbench / ConsolePanel.
@@ -450,6 +503,7 @@ export function AiAssistantPanel({
           errorContext: fixRequest.errorContext,
           fileOverride: fixRequest.file,
           retryCount: fixRequest.retryCount,
+          modeOverride: "chat",
         }
       );
     });
@@ -547,49 +601,95 @@ export function AiAssistantPanel({
         </div>
       </div>
 
-      {/* Provider / Model Badge */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/60 bg-zinc-900/40 px-3 py-1.5">
-        <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+      {/* Mode Selector + Provider Badge */}
+      <div className="flex flex-col gap-1.5 border-b border-zinc-800/60 bg-zinc-900/40 px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="AI Assistant mode"
+            className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              onClick={() => setMode("chat")}
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                mode === "chat"
+                  ? "bg-blue-600/25 font-medium text-blue-200"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <MessageSquare className="h-3 w-3" />
+              Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("architect")}
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                mode === "architect"
+                  ? "bg-violet-600/25 font-medium text-violet-200"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Boxes className="h-3 w-3" />
+              Architect
+            </button>
+          </div>
+
+          {availableProviders.length > 1 && (
+            <select
+              value={selectedProvider}
+              onChange={(event) =>
+                handleProviderChange(event.target.value as ProviderId)
+              }
+              aria-label="Select model provider"
+              disabled={isStreaming}
+              className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-200 focus:border-blue-500 focus:outline-none disabled:opacity-60"
+            >
+              {availableProviders.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <span className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
           <span className="truncate">
             {selectedProvider} · {activeModel}
           </span>
         </span>
-
-        {availableProviders.length > 1 && (
-          <select
-            value={selectedProvider}
-            onChange={(event) =>
-              handleProviderChange(event.target.value as ProviderId)
-            }
-            aria-label="Select model provider"
-            disabled={isStreaming}
-            className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-200 focus:border-blue-500 focus:outline-none disabled:opacity-60"
-          >
-            {availableProviders.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.label}
-              </option>
-            ))}
-          </select>
-        )}
       </div>
 
       {/* Messages */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3 text-xs">
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-zinc-500">
-            <Sparkles className="h-7 w-7 text-zinc-700" />
-            <p className="text-zinc-400">
-              Ask about{" "}
-              <code className="font-mono text-zinc-200">
-                {activeFile?.path ?? "your code"}
-              </code>
-              , request refactors, or diagnose errors.
-            </p>
-            <p className="text-[11px] text-zinc-600">
-              Suggested edits open in Monaco Diff Preview before applying.
-            </p>
+            {mode === "architect" ? (
+              <>
+                <Boxes className="h-7 w-7 text-violet-500/60" />
+                <p className="text-zinc-300">Multi-File Architect Mode</p>
+                <p className="text-[11px] text-zinc-500">
+                  Describe a feature across multiple files. Proposed files open
+                  in a diff review queue before touching your workspace.
+                </p>
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-7 w-7 text-zinc-700" />
+                <p className="text-zinc-400">
+                  Ask about{" "}
+                  <code className="font-mono text-zinc-200">
+                    {activeFile?.path ?? "your code"}
+                  </code>
+                  , request refactors, or diagnose errors.
+                </p>
+                <p className="text-[11px] text-zinc-600">
+                  Suggested edits open in Monaco Diff Preview before applying.
+                </p>
+              </>
+            )}
           </div>
         ) : (
           messages.map((msg) => {
@@ -601,6 +701,11 @@ export function AiAssistantPanel({
                       Fix attempt {msg.retryCount}/{MAX_FIX_ATTEMPTS}
                     </span>
                   )}
+                  {!msg.retryCount && msg.mode === "architect" && (
+                    <span className="rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[9px] text-violet-200">
+                      Architect
+                    </span>
+                  )}
                   <div className="max-w-[90%] whitespace-pre-wrap break-words rounded-lg bg-blue-600/20 px-3 py-2 text-zinc-100 ring-1 ring-blue-500/30">
                     {msg.content}
                   </div>
@@ -610,7 +715,10 @@ export function AiAssistantPanel({
 
             const segments = parseAnswerSegments(msg.content);
             const targetPath = msg.targetFilePath ?? activeFile?.path ?? null;
+            const proposedFiles = msg.proposedFiles ?? [];
+            const hasProposedFiles = proposedFiles.length > 0;
             const canReviewPrimary =
+              !hasProposedFiles &&
               Boolean(msg.extractedCode) &&
               Boolean(targetPath) &&
               !isStreaming;
@@ -642,6 +750,62 @@ export function AiAssistantPanel({
                       {msg.thinking}
                     </pre>
                   </details>
+                )}
+
+                {/* Proposed Multi-File Checklist */}
+                {!msg.error && hasProposedFiles && (
+                  <div className="space-y-1.5 rounded-md border border-violet-500/30 bg-violet-950/20 p-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold tracking-wider text-violet-200 uppercase">
+                        Proposed Changes ({proposedFiles.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onReviewProposedFiles(proposedFiles, 0)}
+                        disabled={isStreaming}
+                        className="inline-flex items-center gap-1 rounded bg-violet-600 px-2 py-0.5 text-[10px] font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <GitCompare className="h-3 w-3" />
+                        Review {proposedFiles.length}{" "}
+                        {proposedFiles.length === 1 ? "Change" : "Changes"}
+                      </button>
+                    </div>
+                    <ul className="space-y-1">
+                      {proposedFiles.map((file, fileIdx) => {
+                        const isNew = !(file.path in vfs);
+                        return (
+                          <li key={file.path}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onReviewProposedFiles(proposedFiles, fileIdx)
+                              }
+                              disabled={isStreaming}
+                              className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left transition-colors hover:bg-zinc-900/70 disabled:opacity-60"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-zinc-200">
+                                {isNew ? (
+                                  <FilePlus2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <FilePenLine className="h-3 w-3 shrink-0 text-amber-400" />
+                                )}
+                                <span className="truncate">{file.path}</span>
+                              </span>
+                              <span
+                                className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-medium ${
+                                  isNew
+                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                    : "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                                }`}
+                              >
+                                {isNew ? "New" : "Modified"}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
                 )}
 
                 {msg.error && (
@@ -677,6 +841,7 @@ export function AiAssistantPanel({
 
                     codeBlockIdx += 1;
                     const copyKey = `${msg.id}-${codeBlockIdx}`;
+                    const isMermaid = seg.language.toLowerCase() === "mermaid";
 
                     return (
                       <div
@@ -707,27 +872,38 @@ export function AiAssistantPanel({
                                 </>
                               )}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (!targetPath) return;
-                                onReviewDiff(
-                                  targetPath,
-                                  seg.value,
-                                  msg.fromErrorFix
-                                );
-                              }}
-                              disabled={!targetPath}
-                              title={
-                                targetPath
-                                  ? `Review diff against ${targetPath}`
-                                  : "Open a file to review diff"
-                              }
-                              className="inline-flex items-center gap-1 rounded bg-blue-600/20 px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition-colors hover:bg-blue-600/35 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <GitCompare className="h-3 w-3" />
-                              Review Diff
-                            </button>
+                            {isMermaid ? (
+                              <button
+                                type="button"
+                                onClick={() => onOpenDiagram(seg.value)}
+                                className="inline-flex items-center gap-1 rounded bg-violet-600/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-200 transition-colors hover:bg-violet-600/35"
+                              >
+                                <Network className="h-3 w-3" />
+                                Open in Diagram View
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!targetPath) return;
+                                  onReviewDiff(
+                                    targetPath,
+                                    seg.value,
+                                    msg.fromErrorFix
+                                  );
+                                }}
+                                disabled={!targetPath}
+                                title={
+                                  targetPath
+                                    ? `Review diff against ${targetPath}`
+                                    : "Open a file to review diff"
+                                }
+                                className="inline-flex items-center gap-1 rounded bg-blue-600/20 px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition-colors hover:bg-blue-600/35 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <GitCompare className="h-3 w-3" />
+                                Review Diff
+                              </button>
+                            )}
                           </div>
                         </div>
                         <pre className="overflow-x-auto p-2.5 font-mono text-[11px] leading-relaxed text-zinc-100">
@@ -736,6 +912,17 @@ export function AiAssistantPanel({
                       </div>
                     );
                   })}
+
+                {!msg.error && msg.mermaidCode && !isStreaming && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDiagram(msg.mermaidCode ?? "")}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-violet-500/40 bg-violet-600/20 px-2.5 py-1.5 text-[11px] font-medium text-violet-200 transition-colors hover:bg-violet-600/35"
+                  >
+                    <Network className="h-3.5 w-3.5" />
+                    Open in Diagram View
+                  </button>
+                )}
 
                 {!msg.error && canReviewPrimary && msg.extractedCode && targetPath && (
                   <button
@@ -802,9 +989,11 @@ export function AiAssistantPanel({
             onKeyDown={handleKeyDown}
             rows={2}
             placeholder={
-              activeFile
-                ? `Ask about ${activeFile.path}…`
-                : "Ask a coding question…"
+              mode === "architect"
+                ? "Plan multi-file changes across the workspace…"
+                : activeFile
+                  ? `Ask about ${activeFile.path}…`
+                  : "Ask a coding question…"
             }
             aria-label="AI prompt"
             className="resize-none bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
@@ -826,10 +1015,14 @@ export function AiAssistantPanel({
               <button
                 type="submit"
                 disabled={!prompt.trim()}
-                className="inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  mode === "architect"
+                    ? "bg-violet-600 hover:bg-violet-500"
+                    : "bg-blue-600 hover:bg-blue-500"
+                }`}
               >
                 <Send className="h-3 w-3" />
-                Send
+                {mode === "architect" ? "Architect" : "Send"}
               </button>
             )}
           </div>

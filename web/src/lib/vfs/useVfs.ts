@@ -239,6 +239,148 @@ export function useVfs(storageKey: string = VFS_STORAGE_KEY) {
     return { ok: true, path };
   }, []);
 
+  const upsertFile = useCallback(
+    (rawPath: string, rawContent: string): VfsMutationResult => {
+      const normalized = normalizePath(rawPath);
+      if (!normalized) {
+        return {
+          ok: false,
+          error: "Invalid path (avoid .., absolute paths, .git/, node_modules/).",
+        };
+      }
+
+      const content = normalizeLineEndings(rawContent);
+      const fileBytes = measureBytes(content);
+      if (fileBytes > VFS_LIMITS.maxFileBytes) {
+        return { ok: false, error: `"${normalized}" exceeds the 1 MB file limit.` };
+      }
+
+      const current = vfsRef.current;
+      const existing = current[normalized];
+      if (existing?.readOnly) {
+        return { ok: false, error: `"${normalized}" is read-only.` };
+      }
+      if (!existing && hasCaseCollision(current, normalized)) {
+        return {
+          ok: false,
+          error: `"${normalized}" conflicts with an existing file's casing.`,
+        };
+      }
+      if (!existing && Object.keys(current).length >= VFS_LIMITS.maxFiles) {
+        return {
+          ok: false,
+          error: `Workspace limit of ${VFS_LIMITS.maxFiles} files reached.`,
+        };
+      }
+
+      const deltaBytes = existing
+        ? fileBytes - measureBytes(existing.content)
+        : measureBytes(normalized) + fileBytes;
+      if (measureVfsBytes(current) + deltaBytes > VFS_LIMITS.maxTotalBytes) {
+        return {
+          ok: false,
+          error: "Workspace exceeds the 4 MB total size limit.",
+        };
+      }
+
+      const nextFile: VfsFile = existing
+        ? {
+            ...existing,
+            content,
+            version: existing.version + 1,
+            updatedAt: Date.now(),
+          }
+        : {
+            path: normalized,
+            content,
+            language: languageFromPath(normalized),
+            version: 1,
+            updatedAt: Date.now(),
+          };
+
+      const next = { ...current, [normalized]: nextFile };
+      vfsRef.current = next;
+      setVfs(next);
+      setSaveStatus("saving");
+      return { ok: true, path: normalized };
+    },
+    []
+  );
+
+  const applyFiles = useCallback(
+    (
+      changes: { path: string; content: string }[]
+    ): { applied: VfsPath[]; errors: string[] } => {
+      const next: VfsMap = { ...vfsRef.current };
+      const applied: VfsPath[] = [];
+      const errors: string[] = [];
+      const now = Date.now();
+      let totalBytes = measureVfsBytes(next);
+
+      for (const change of changes) {
+        const normalized = normalizePath(change.path);
+        if (!normalized) {
+          errors.push(`Invalid path: "${change.path}".`);
+          continue;
+        }
+        const content = normalizeLineEndings(change.content);
+        const fileBytes = measureBytes(content);
+        if (fileBytes > VFS_LIMITS.maxFileBytes) {
+          errors.push(`"${normalized}" exceeds the 1 MB file limit.`);
+          continue;
+        }
+
+        const existing = next[normalized];
+        if (existing?.readOnly) {
+          errors.push(`"${normalized}" is read-only.`);
+          continue;
+        }
+        if (!existing && hasCaseCollision(next, normalized)) {
+          errors.push(`"${normalized}" conflicts with an existing file's casing.`);
+          continue;
+        }
+        if (!existing && Object.keys(next).length >= VFS_LIMITS.maxFiles) {
+          errors.push(`Workspace limit of ${VFS_LIMITS.maxFiles} files reached.`);
+          continue;
+        }
+
+        const deltaBytes = existing
+          ? fileBytes - measureBytes(existing.content)
+          : measureBytes(normalized) + fileBytes;
+        if (totalBytes + deltaBytes > VFS_LIMITS.maxTotalBytes) {
+          errors.push(`"${normalized}" would exceed the 4 MB workspace limit.`);
+          continue;
+        }
+
+        next[normalized] = existing
+          ? {
+              ...existing,
+              content,
+              version: existing.version + 1,
+              updatedAt: now,
+            }
+          : {
+              path: normalized,
+              content,
+              language: languageFromPath(normalized),
+              version: 1,
+              updatedAt: now,
+            };
+        totalBytes += deltaBytes;
+        applied.push(normalized);
+      }
+
+      if (applied.length > 0) {
+        vfsRef.current = next;
+        setVfs(next);
+        setSaveStatus("saving");
+      }
+
+      return { applied, errors };
+    },
+    []
+  );
+
   const replaceVfs = useCallback(
     (template: VfsMap) => {
       clearPendingSave();
@@ -275,6 +417,8 @@ export function useVfs(storageKey: string = VFS_STORAGE_KEY) {
     createFile,
     updateFileContent,
     deleteFile,
+    upsertFile,
+    applyFiles,
     replaceVfs,
     resetVfs,
   };
