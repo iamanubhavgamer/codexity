@@ -55,6 +55,17 @@ import {
 } from "@/lib/compilers";
 import { buildHtmlPreview, findPreviewHtmlEntry } from "@/lib/html-preview";
 import LivePreviewPane from "@/components/LivePreviewPane";
+import SelfHealPanel from "@/components/SelfHealPanel";
+import {
+  SELF_HEAL_MAX_ATTEMPTS,
+  clearSelfHealTraces,
+  exportSelfHealTracesJsonl,
+  loadSelfHealTraces,
+  runSelfHealLoop,
+  verifyHtmlPreviewInShadowIframe,
+  type SelfHealSessionState,
+  type SelfHealVerifyResult,
+} from "@/lib/self-heal";
 import { runPyodideJudge } from "@/lib/judge-runner";
 import { runPythonInBrowser, stopPythonRunner } from "@/lib/pyodide-runner";
 import {
@@ -292,6 +303,29 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       previousContent: string;
     }>;
   } | null>(null);
+  const [selfHealSession, setSelfHealSession] =
+    useState<SelfHealSessionState | null>(null);
+  const [previewError, setPreviewError] = useState<{
+    path: VfsPath;
+    message: string;
+  } | null>(null);
+  const [traceCount, setTraceCount] = useState(0);
+  const selfHealAbortRef = useRef<AbortController | null>(null);
+  const previewSourcePathRef = useRef<VfsPath | null>(null);
+
+  useEffect(() => {
+    setTraceCount(loadSelfHealTraces().length);
+  }, []);
+
+  useEffect(() => {
+    previewSourcePathRef.current = previewSourcePath;
+  }, [previewSourcePath]);
+
+  useEffect(() => {
+    return () => {
+      selfHealAbortRef.current?.abort();
+    };
+  }, []);
   const [fixAttemptCount, setFixAttemptCount] = useState(0);
   const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
@@ -645,6 +679,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       previewSourcePath ?? activeFile?.path ?? null
     );
     if (!target) return;
+    setPreviewError(null);
     setPreviewUrl(null);
     setPreviewSourcePath(target);
     setPreviewSrcDoc(buildHtmlPreview(target, vfs));
@@ -689,6 +724,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       return;
     }
     const timer = window.setTimeout(() => {
+      setPreviewError(null);
       setPreviewSourcePath(target);
       setPreviewSrcDoc(buildHtmlPreview(target, vfs));
     }, 250);
@@ -1285,24 +1321,487 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const nextFixAttempt = Math.min(fixAttemptCount + 1, MAX_FIX_ATTEMPTS);
   const canRetryFix = fixAttemptCount < MAX_FIX_ATTEMPTS;
 
-  const defaultFixErrorButton = canRetryFix ? (
-    <button
-      type="button"
-      onClick={handleRequestFixError}
-      disabled={!activeFile}
-      className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      <Wrench className="h-3 w-3" />
-      {lastRunWasVerification && fixAttemptCount > 0
-        ? `Still failing — Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
-        : fixAttemptCount > 0
-          ? `Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
-          : "Fix Error with AI"}
-    </button>
-  ) : (
-    <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-zinc-900 px-2.5 py-1 text-[11px] text-rose-300">
-      Max fix attempts reached ({MAX_FIX_ATTEMPTS}/{MAX_FIX_ATTEMPTS})
-    </span>
+  const isSelfHealing =
+    selfHealSession?.phase === "diagnosing" ||
+    selfHealSession?.phase === "verifying";
+
+  const handlePreviewError = useCallback((message: string) => {
+    const trimmed = message.trim();
+    if (!trimmed || selfHealAbortRef.current) return;
+    const entry = previewSourcePathRef.current ?? "index.html";
+    setPreviewError((prev) =>
+      prev && prev.message === trimmed && prev.path === entry
+        ? prev
+        : { path: entry, message: trimmed.slice(0, 2000) }
+    );
+  }, []);
+
+  const handleStopSelfHeal = useCallback(() => {
+    selfHealAbortRef.current?.abort();
+    selfHealAbortRef.current = null;
+    stopPythonRunner();
+  }, []);
+
+  const handleApplySelfHealFiles = useCallback(
+    (files: ProposedFileChange[]) => {
+      if (files.length === 0) return;
+
+      const preSnapshots = files.map((item) => {
+        const existing = vfs[item.path];
+        return {
+          path: item.path,
+          existed: Boolean(existing),
+          previousContent: existing?.content ?? "",
+        };
+      });
+
+      const { applied, errors } = applyFiles(
+        files.map((item) => ({ path: item.path, content: item.content }))
+      );
+
+      if (errors.length > 0) {
+        setConsoleOpen(true);
+        setConsoleTab("output");
+        setRunError(errors.join("\n"));
+        return;
+      }
+
+      if (applied.length > 0) {
+        const appliedSet = new Set(applied);
+        setLastAppliedBatch({
+          label:
+            applied.length === 1
+              ? applied[0]
+              : `${applied.length} healed files`,
+          snapshots: preSnapshots.filter((snap) => appliedSet.has(snap.path)),
+        });
+
+        if (isServerRunning) {
+          for (const item of files) {
+            if (appliedSet.has(item.path)) {
+              void syncFileToWebContainer(item.path, item.content).catch(
+                () => {}
+              );
+            }
+          }
+        }
+
+        setOpenTabs((prev) => {
+          const next = [...prev];
+          for (const filePath of applied) {
+            if (!next.includes(filePath)) next.push(filePath);
+          }
+          return next;
+        });
+        setActivePath(applied[0]);
+
+        const nextVfs: VfsMap = { ...vfs };
+        const now = Date.now();
+        for (const item of files) {
+          if (!appliedSet.has(item.path)) continue;
+          const existing = nextVfs[item.path];
+          nextVfs[item.path] = existing
+            ? {
+                ...existing,
+                content: item.content,
+                version: existing.version + 1,
+                updatedAt: now,
+              }
+            : {
+                path: item.path,
+                content: item.content,
+                language: languageFromPath(item.path),
+                version: 1,
+                updatedAt: now,
+              };
+        }
+
+        if (selfHealSession?.source === "preview") {
+          setPreviewError(null);
+          const target = findPreviewHtmlEntry(
+            nextVfs,
+            previewSourcePath ?? applied[0]
+          );
+          if (target) {
+            setPreviewSourcePath(target);
+            setPreviewSrcDoc(buildHtmlPreview(target, nextVfs));
+            setLivePreviewOpen(true);
+          }
+        } else if (
+          selfHealSession?.source === "judge" &&
+          selfHealSession.verifiedJudgeSummary
+        ) {
+          setJudgeSummaryByFile((prev) => ({
+            ...prev,
+            [selfHealSession.entryPath]: selfHealSession.verifiedJudgeSummary!,
+          }));
+          setFixAttemptCount(0);
+          setLastRunWasVerification(false);
+        } else if (selfHealSession?.source === "execution") {
+          setRunError(null);
+          setFixAttemptCount(0);
+          setLastRunWasVerification(false);
+        }
+      }
+    },
+    [
+      vfs,
+      applyFiles,
+      isServerRunning,
+      selfHealSession,
+      previewSourcePath,
+    ]
+  );
+
+  const startSelfHeal = useCallback(
+    async (params: {
+      source: "execution" | "judge" | "preview";
+      targetPath: VfsPath;
+      initialError: string;
+      initialStdout?: string;
+      initialExitCode?: number | null;
+      initialStatus?: string;
+      verifyCandidate: (
+        patchedVfs: VfsMap,
+        entryPath: VfsPath,
+        signal: AbortSignal
+      ) => Promise<SelfHealVerifyResult>;
+    }) => {
+      if (selfHealAbortRef.current || isRunning || isJudging) return;
+      const controller = new AbortController();
+      selfHealAbortRef.current = controller;
+
+      try {
+        const result = await runSelfHealLoop({
+          source: params.source,
+          entryPath: params.targetPath,
+          entryLanguage: detectLanguage(params.targetPath),
+          vfsSnapshot: vfs,
+          initialError: params.initialError,
+          initialStdout: params.initialStdout,
+          initialExitCode: params.initialExitCode,
+          initialStatus: params.initialStatus,
+          aiConfig: {
+            provider: aiSettings.provider,
+            model: aiSettings.model,
+            groqApiKey: aiSettings.groqApiKey,
+            openrouterApiKey: aiSettings.openrouterApiKey,
+          },
+          maxAttempts: SELF_HEAL_MAX_ATTEMPTS,
+          signal: controller.signal,
+          verifyCandidate: params.verifyCandidate,
+          onUpdate: (nextState) => {
+            setSelfHealSession(nextState);
+          },
+        });
+        if (result.traceSaved) {
+          setTraceCount(loadSelfHealTraces().length);
+        }
+      } finally {
+        if (selfHealAbortRef.current === controller) {
+          selfHealAbortRef.current = null;
+        }
+      }
+    },
+    [vfs, isRunning, isJudging, aiSettings]
+  );
+
+  const handleStartExecutionSelfHeal = useCallback(async () => {
+    if (!runError && (!runResult || runResult.exitCode === 0)) return;
+    const targetFile = (runFilePath ? vfs[runFilePath] : null) ?? activeFile;
+    if (!targetFile) return;
+
+    const monacoLang = detectLanguage(targetFile.path);
+    const mode = getExecutionMode(monacoLang);
+    const initialError =
+      runError ?? (runResult?.error || streamLogRef.current || "Execution failed.");
+
+    await startSelfHeal({
+      source: "execution",
+      targetPath: targetFile.path,
+      initialError,
+      initialStdout: runResult?.output ?? "",
+      initialExitCode: runResult?.exitCode ?? 1,
+      initialStatus: runError ? "error" : runResult?.status,
+      verifyCandidate: async (patchedVfs, entryPath, signal) => {
+        if (mode === "html-preview") {
+          return verifyHtmlPreviewInShadowIframe(patchedVfs, entryPath, signal);
+        }
+        const patchedFile = patchedVfs[entryPath];
+        if (!patchedFile) {
+          return {
+            passed: false,
+            summary: `Missing file "${entryPath}" in patched workspace.`,
+          };
+        }
+        if (monacoLang === "python" && pythonMode === "pyodide") {
+          const res = await runPythonInBrowser({
+            code: patchedFile.content,
+            entryPath,
+            files: patchedVfs,
+            stdin,
+          });
+          const passed = res.exitCode === 0;
+          return {
+            passed,
+            summary: passed
+              ? "Pyodide exited cleanly (exit code 0)."
+              : `Pyodide failed (exit code ${res.exitCode ?? "?"}).`,
+            errorDetails: passed ? undefined : res.error || res.output,
+            stdout: res.output,
+            exitCode: res.exitCode,
+            status: res.status,
+          };
+        }
+
+        const helperFiles = collectHelperFiles(
+          entryPath,
+          patchedFile.content,
+          patchedVfs
+        );
+        const response = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal,
+          body: JSON.stringify({
+            language: monacoLang,
+            code: patchedFile.content,
+            input: stdin,
+            files: helperFiles,
+          }),
+        });
+        const data = (await response.json()) as Partial<RunResponse> & {
+          error?: string;
+        };
+        if (!response.ok) {
+          return {
+            passed: false,
+            summary: `Cloud runner HTTP ${response.status}.`,
+            errorDetails:
+              typeof data.error === "string"
+                ? data.error
+                : "Execution request failed.",
+          };
+        }
+        const exitCode = typeof data.exitCode === "number" ? data.exitCode : null;
+        const errText = typeof data.error === "string" ? data.error : "";
+        const outText = typeof data.output === "string" ? data.output : "";
+        const statusText = typeof data.status === "string" ? data.status : "unknown";
+        const passed =
+          exitCode === 0 ||
+          (exitCode === null && !errText.trim() && statusText !== "error");
+
+        return {
+          passed,
+          summary: passed
+            ? `Cloud runner passed (${statusText}, exit 0).`
+            : `Cloud runner failed (${statusText}, exit ${exitCode ?? "?"}).`,
+          errorDetails: passed ? undefined : errText || outText || statusText,
+          stdout: outText,
+          exitCode,
+          status: statusText,
+        };
+      },
+    });
+  }, [
+    runError,
+    runResult,
+    runFilePath,
+    vfs,
+    activeFile,
+    pythonMode,
+    stdin,
+    startSelfHeal,
+  ]);
+
+  const handleStartJudgeSelfHeal = useCallback(async () => {
+    if (!activeFile || !activeJudgeSummary || activeTestCases.length === 0) {
+      return;
+    }
+    const failingPairs = activeJudgeSummary.results
+      .map((res, idx) => ({ res, tc: activeTestCases[idx], idx }))
+      .filter(({ res }) => res.verdict !== "AC");
+    if (failingPairs.length === 0) return;
+
+    const monacoLang = detectLanguage(activeFile.path);
+    const usePyodide = monacoLang === "python" && pythonMode === "pyodide";
+    if (!usePyodide && !getCompilerId(monacoLang)) return;
+
+    const initialError = failingPairs
+      .slice(0, 6)
+      .map(({ res, tc, idx }) => {
+        const name = tc?.name ?? `Test ${idx + 1}`;
+        return [
+          `Test "${name}" failed (${res.verdict}).`,
+          tc ? `Input (stdin):\n${tc.input || "(empty)"}` : "",
+          `Expected output:\n${res.expectedOutput || "(empty)"}`,
+          `Actual output:\n${res.actualOutput || "(empty)"}`,
+          res.error?.trim() ? `stderr / error:\n${res.error.trim()}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+      })
+      .join("\n\n---\n\n");
+
+    const testsSnapshot = [...activeTestCases];
+
+    await startSelfHeal({
+      source: "judge",
+      targetPath: activeFile.path,
+      initialError,
+      initialStatus: activeJudgeSummary.overallVerdict,
+      verifyCandidate: async (patchedVfs, entryPath, signal) => {
+        const patchedFile = patchedVfs[entryPath];
+        if (!patchedFile) {
+          return { passed: false, summary: `Missing file "${entryPath}".` };
+        }
+        let summary: JudgeSummary;
+        if (usePyodide) {
+          summary = await runPyodideJudge({
+            code: patchedFile.content,
+            entryPath,
+            files: patchedVfs,
+            tests: testsSnapshot,
+            timeLimitSec: 2,
+          });
+        } else {
+          const response = await fetch("/api/judge", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal,
+            body: JSON.stringify({
+              language: monacoLang,
+              code: patchedFile.content,
+              tests: testsSnapshot,
+              timeLimitSec: 5,
+            }),
+          });
+          const data = (await response.json()) as Partial<JudgeSummary> & {
+            error?: string;
+          };
+          if (!response.ok) {
+            return {
+              passed: false,
+              summary: `Judge HTTP ${response.status}.`,
+              errorDetails:
+                typeof data.error === "string"
+                  ? data.error
+                  : "Judge verification request failed.",
+            };
+          }
+          summary = {
+            passed: typeof data.passed === "number" ? data.passed : 0,
+            total:
+              typeof data.total === "number" ? data.total : testsSnapshot.length,
+            overallVerdict:
+              typeof data.overallVerdict === "string"
+                ? data.overallVerdict
+                : "ERR",
+            maxTimeSec:
+              typeof data.maxTimeSec === "number" ? data.maxTimeSec : 0,
+            results: Array.isArray(data.results) ? data.results : [],
+            runtime: "cloud",
+          };
+        }
+
+        const passed = summary.total > 0 && summary.passed === summary.total;
+        if (passed) {
+          return {
+            passed: true,
+            summary: `All ${summary.total}/${summary.total} judge tests passed (AC).`,
+            judgeSummary: summary,
+          };
+        }
+        const failDetails = summary.results
+          .map((res, idx) => ({ res, tc: testsSnapshot[idx], idx }))
+          .filter(({ res }) => res.verdict !== "AC")
+          .slice(0, 5)
+          .map(({ res, tc, idx }) =>
+            [
+              `Test "${tc?.name ?? idx + 1}" (${res.verdict})`,
+              tc ? `Input: ${tc.input}` : "",
+              `Expected: ${res.expectedOutput}`,
+              `Actual: ${res.actualOutput}`,
+              res.error?.trim() ? `Error: ${res.error.trim()}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n")
+          )
+          .join("\n\n");
+
+        return {
+          passed: false,
+          summary: `${summary.passed}/${summary.total} passed (${summary.overallVerdict}).`,
+          errorDetails: failDetails,
+          status: summary.overallVerdict,
+          judgeSummary: summary,
+        };
+      },
+    });
+  }, [
+    activeFile,
+    activeJudgeSummary,
+    activeTestCases,
+    pythonMode,
+    startSelfHeal,
+  ]);
+
+  const handleStartPreviewSelfHeal = useCallback(async () => {
+    if (!previewError) return;
+    const entry = findPreviewHtmlEntry(vfs, previewError.path);
+    if (!entry) return;
+
+    await startSelfHeal({
+      source: "preview",
+      targetPath: entry,
+      initialError: previewError.message,
+      initialStatus: "preview-error",
+      verifyCandidate: (patchedVfs, entryPath, signal) =>
+        verifyHtmlPreviewInShadowIframe(patchedVfs, entryPath, signal),
+    });
+  }, [previewError, vfs, startSelfHeal]);
+
+  const handleExportTraces = useCallback(() => {
+    exportSelfHealTracesJsonl();
+  }, []);
+
+  const handleClearTraces = useCallback(() => {
+    clearSelfHealTraces();
+    setTraceCount(0);
+  }, []);
+
+  const defaultFixErrorButton = (
+    <div className="inline-flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        onClick={() => void handleStartExecutionSelfHeal()}
+        disabled={!activeFile || isSelfHealing || isRunning}
+        title="Run autonomous 3-attempt shadow-verified debug loop"
+        className="inline-flex items-center gap-1.5 rounded-md bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <Sparkles className="h-3 w-3" />
+        {isSelfHealing ? "Auto-Healing…" : `Auto-Heal (${SELF_HEAL_MAX_ATTEMPTS}×)`}
+      </button>
+      {canRetryFix ? (
+        <button
+          type="button"
+          onClick={handleRequestFixError}
+          disabled={!activeFile}
+          className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Wrench className="h-3 w-3" />
+          {lastRunWasVerification && fixAttemptCount > 0
+            ? `Still failing — Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
+            : fixAttemptCount > 0
+              ? `Retry Fix with AI (Attempt ${nextFixAttempt}/${MAX_FIX_ATTEMPTS})`
+              : "Fix Error with AI"}
+        </button>
+      ) : (
+        <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-zinc-900 px-2.5 py-1 text-[11px] text-rose-300">
+          Max fix attempts reached ({MAX_FIX_ATTEMPTS}/{MAX_FIX_ATTEMPTS})
+        </span>
+      )}
+    </div>
   );
 
   const showStopButton =
@@ -1694,10 +2193,26 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
                   onSelectEntry={handleSelectPreviewEntry}
                   onRefresh={handleRefreshPreview}
                   onClose={() => setLivePreviewOpen(false)}
+                  onForwardError={handlePreviewError}
                 />
               </div>
             )}
           </div>
+
+          {/* Autonomous Self-Healing Debug Loop Panel */}
+          <SelfHealPanel
+            session={selfHealSession}
+            previewError={previewError}
+            traceCount={traceCount}
+            onAutoHealPreviewError={() => void handleStartPreviewSelfHeal()}
+            onDismissPreviewError={() => setPreviewError(null)}
+            onStop={handleStopSelfHeal}
+            onDismissSession={() => setSelfHealSession(null)}
+            onReviewFiles={(files) => handleReviewProposedFiles(files, 0)}
+            onApplyFilesNow={handleApplySelfHealFiles}
+            onExportTraces={handleExportTraces}
+            onClearTraces={handleClearTraces}
+          />
 
           {/* Collapsible Console Panel */}
           <ConsolePanel
@@ -1723,18 +2238,41 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             errorActionSlot={fixErrorSlot ?? defaultFixErrorButton}
             judgeStatus={judgeStatus}
             judgeSlot={
-              <JudgePanel
-                activeFile={activeFile}
-                testCases={activeTestCases}
-                onTestCasesChange={handleTestCasesChange}
-                summary={activeJudgeSummary}
-                isJudging={isJudging}
-                judgeProgress={judgeProgress}
-                judgeError={judgeError}
-                runtimeLabel={judgeRuntimeLabel}
-                onRunAllTests={() => void handleRunAllTests()}
-                onFixFailingTest={handleFixFailingTest}
-              />
+              <div className="flex h-full min-h-0 flex-col">
+                {judgeStatus === "fail" && activeJudgeSummary && activeFile && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-[11px]">
+                    <span className="text-rose-200">
+                      {activeJudgeSummary.passed}/{activeJudgeSummary.total}{" "}
+                      tests passed ({activeJudgeSummary.overallVerdict})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleStartJudgeSelfHeal()}
+                      disabled={isSelfHealing || isJudging || isRunning}
+                      className="inline-flex items-center gap-1 rounded bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      {isSelfHealing
+                        ? "Auto-Healing…"
+                        : `Auto-Heal All Tests (${SELF_HEAL_MAX_ATTEMPTS}×)`}
+                    </button>
+                  </div>
+                )}
+                <div className="min-h-0 flex-1">
+                  <JudgePanel
+                    activeFile={activeFile}
+                    testCases={activeTestCases}
+                    onTestCasesChange={handleTestCasesChange}
+                    summary={activeJudgeSummary}
+                    isJudging={isJudging}
+                    judgeProgress={judgeProgress}
+                    judgeError={judgeError}
+                    runtimeLabel={judgeRuntimeLabel}
+                    onRunAllTests={() => void handleRunAllTests()}
+                    onFixFailingTest={handleFixFailingTest}
+                  />
+                </div>
+              </div>
             }
           />
         </main>
