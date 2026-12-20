@@ -26,6 +26,8 @@ import {
   Wrench,
   Settings,
   X,
+  Eye,
+  Undo2,
 } from "lucide-react";
 import {
   AiAssistantPanel,
@@ -51,7 +53,8 @@ import {
   type RunFilePayload,
   type RunResponse,
 } from "@/lib/compilers";
-import { buildHtmlPreview } from "@/lib/html-preview";
+import { buildHtmlPreview, findPreviewHtmlEntry } from "@/lib/html-preview";
+import LivePreviewPane from "@/components/LivePreviewPane";
 import { runPyodideJudge } from "@/lib/judge-runner";
 import { runPythonInBrowser, stopPythonRunner } from "@/lib/pyodide-runner";
 import {
@@ -279,6 +282,16 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
   const [diagramSource, setDiagramSource] = useState("");
   const [diffQueue, setDiffQueue] = useState<PendingDiffItem[]>([]);
   const [diffIndex, setDiffIndex] = useState(0);
+  const [livePreviewOpen, setLivePreviewOpen] = useState(false);
+  const [previewAutoRefresh, setPreviewAutoRefresh] = useState(true);
+  const [lastAppliedBatch, setLastAppliedBatch] = useState<{
+    label: string;
+    snapshots: Array<{
+      path: VfsPath;
+      existed: boolean;
+      previousContent: string;
+    }>;
+  } | null>(null);
   const [fixAttemptCount, setFixAttemptCount] = useState(0);
   const [lastRunWasVerification, setLastRunWasVerification] = useState(false);
   const [fixRequest, setFixRequest] = useState<FixRequest | null>(null);
@@ -618,18 +631,69 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     });
   }, []);
 
+  const htmlPaths = useMemo(
+    () =>
+      Object.keys(vfs)
+        .filter((filePath) => /\.html?$/i.test(filePath))
+        .sort((a, b) => a.localeCompare(b)),
+    [vfs]
+  );
+
   const handleRefreshPreview = useCallback(() => {
-    const target =
-      previewSourcePath && vfs[previewSourcePath]
-        ? previewSourcePath
-        : activeFile && detectLanguage(activeFile.path) === "html"
-          ? activeFile.path
-          : null;
+    const target = findPreviewHtmlEntry(
+      vfs,
+      previewSourcePath ?? activeFile?.path ?? null
+    );
     if (!target) return;
     setPreviewUrl(null);
     setPreviewSourcePath(target);
     setPreviewSrcDoc(buildHtmlPreview(target, vfs));
   }, [previewSourcePath, activeFile, vfs]);
+
+  const handleSelectPreviewEntry = useCallback(
+    (entryPath: VfsPath) => {
+      if (!vfs[entryPath]) return;
+      setPreviewUrl(null);
+      setPreviewSourcePath(entryPath);
+      setPreviewSrcDoc(buildHtmlPreview(entryPath, vfs));
+    },
+    [vfs]
+  );
+
+  const handleToggleLivePreview = useCallback(() => {
+    setLivePreviewOpen((prev) => {
+      const next = !prev;
+      if (next && !previewUrl) {
+        const target = findPreviewHtmlEntry(
+          vfs,
+          previewSourcePath ?? activeFile?.path ?? null
+        );
+        if (target) {
+          setPreviewSourcePath(target);
+          setPreviewSrcDoc(buildHtmlPreview(target, vfs));
+        }
+      }
+      return next;
+    });
+  }, [previewUrl, vfs, previewSourcePath, activeFile]);
+
+  // Debounced auto-refresh for Live Web Preview when editing HTML/CSS/JS files.
+  useEffect(() => {
+    if (!livePreviewOpen || !previewAutoRefresh || previewUrl) return;
+    const target = findPreviewHtmlEntry(
+      vfs,
+      previewSourcePath ?? activeFile?.path ?? null
+    );
+    if (!target) {
+      setPreviewSrcDoc(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPreviewSourcePath(target);
+      setPreviewSrcDoc(buildHtmlPreview(target, vfs));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [livePreviewOpen, previewAutoRefresh, previewUrl, vfs, previewSourcePath, activeFile]);
 
   /**
    * Executes a specific file snapshot directly (avoiding stale React state
@@ -769,6 +833,7 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
         setPreviewUrl(null);
         setPreviewSourcePath(targetFile.path);
         setPreviewSrcDoc(buildHtmlPreview(targetFile.path, vfsSnapshot));
+        setLivePreviewOpen(true);
         setConsoleTab("preview");
         setLastRunWasVerification(false);
         return;
@@ -1009,9 +1074,15 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     });
   }, [diffIndex]);
 
+  const handleRejectAllDiffs = useCallback(() => {
+    setDiffQueue([]);
+    setDiffIndex(0);
+  }, []);
+
   const handleAcceptApplyDiff = useCallback(() => {
     if (!activeDiff) return;
     const { path, modified } = activeDiff;
+    const previous = vfs[path];
     const result = upsertFile(path, modified);
     if (!result.ok) {
       setConsoleOpen(true);
@@ -1019,6 +1090,17 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       setRunError(result.error);
       return;
     }
+
+    setLastAppliedBatch({
+      label: result.path,
+      snapshots: [
+        {
+          path: result.path,
+          existed: Boolean(previous),
+          previousContent: previous?.content ?? "",
+        },
+      ],
+    });
 
     if (isServerRunning) {
       void syncFileToWebContainer(result.path, modified).catch(() => {});
@@ -1034,41 +1116,105 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
       setDiffIndex((curr) => Math.min(curr, Math.max(0, next.length - 1)));
       return next;
     });
-  }, [activeDiff, upsertFile, isServerRunning, diffIndex]);
+  }, [activeDiff, vfs, upsertFile, isServerRunning, diffIndex]);
 
-  const handleAcceptAllDiffs = useCallback(() => {
-    if (diffQueue.length === 0) return;
-    const { applied, errors } = applyFiles(
-      diffQueue.map((item) => ({ path: item.path, content: item.modified }))
-    );
+  const handleAcceptSelectedDiffs = useCallback(
+    (selectedPaths: string[]) => {
+      if (diffQueue.length === 0 || selectedPaths.length === 0) return;
+      const chosenSet = new Set(selectedPaths);
+      const chosenItems = diffQueue.filter((item) => chosenSet.has(item.path));
+      if (chosenItems.length === 0) return;
 
-    if (errors.length > 0) {
-      setConsoleOpen(true);
-      setConsoleTab("output");
-      setRunError(errors.join("\n"));
-    }
+      const preSnapshots = chosenItems.map((item) => {
+        const existing = vfs[item.path];
+        return {
+          path: item.path,
+          existed: Boolean(existing),
+          previousContent: existing?.content ?? "",
+        };
+      });
 
-    if (applied.length > 0) {
-      if (isServerRunning) {
-        for (const item of diffQueue) {
-          if (applied.includes(item.path)) {
-            void syncFileToWebContainer(item.path, item.modified).catch(() => {});
+      const { applied, errors } = applyFiles(
+        chosenItems.map((item) => ({ path: item.path, content: item.modified }))
+      );
+
+      if (errors.length > 0) {
+        setConsoleOpen(true);
+        setConsoleTab("output");
+        setRunError(errors.join("\n"));
+      }
+
+      if (applied.length > 0) {
+        const appliedSet = new Set(applied);
+        const appliedSnapshots = preSnapshots.filter((snap) =>
+          appliedSet.has(snap.path)
+        );
+        setLastAppliedBatch({
+          label:
+            applied.length === 1 ? applied[0] : `${applied.length} files`,
+          snapshots: appliedSnapshots,
+        });
+
+        if (isServerRunning) {
+          for (const item of chosenItems) {
+            if (appliedSet.has(item.path)) {
+              void syncFileToWebContainer(item.path, item.modified).catch(
+                () => {}
+              );
+            }
           }
         }
-      }
-      setOpenTabs((prev) => {
-        const next = [...prev];
-        for (const path of applied) {
-          if (!next.includes(path)) next.push(path);
+        setOpenTabs((prev) => {
+          const next = [...prev];
+          for (const path of applied) {
+            if (!next.includes(path)) next.push(path);
+          }
+          return next;
+        });
+        setActivePath(applied[0]);
+
+        // Auto-open Live Preview when an HTML entry file is part of the applied batch.
+        if (applied.some((p) => /\.html?$/i.test(p)) && !previewUrl) {
+          setLivePreviewOpen(true);
         }
-        return next;
-      });
-      setActivePath(applied[0]);
+      }
+
+      setDiffQueue([]);
+      setDiffIndex(0);
+    },
+    [diffQueue, vfs, applyFiles, isServerRunning, previewUrl]
+  );
+
+  const handleAcceptAllDiffs = useCallback(() => {
+    handleAcceptSelectedDiffs(diffQueue.map((item) => item.path));
+  }, [diffQueue, handleAcceptSelectedDiffs]);
+
+  const handleUndoLastBatch = useCallback(() => {
+    if (!lastAppliedBatch) return;
+    const deletedPaths: VfsPath[] = [];
+
+    for (const snap of lastAppliedBatch.snapshots) {
+      if (snap.existed) {
+        upsertFile(snap.path, snap.previousContent);
+        if (isServerRunning) {
+          void syncFileToWebContainer(snap.path, snap.previousContent).catch(
+            () => {}
+          );
+        }
+      } else {
+        deleteFile(snap.path);
+        deletedPaths.push(snap.path);
+      }
     }
 
-    setDiffQueue([]);
-    setDiffIndex(0);
-  }, [diffQueue, applyFiles, isServerRunning]);
+    if (deletedPaths.length > 0) {
+      const deletedSet = new Set(deletedPaths);
+      setOpenTabs((prev) => prev.filter((p) => !deletedSet.has(p)));
+      setActivePath((curr) => (curr && deletedSet.has(curr) ? null : curr));
+    }
+
+    setLastAppliedBatch(null);
+  }, [lastAppliedBatch, upsertFile, deleteFile, isServerRunning]);
 
   const handleAcceptApplyAndRerun = useCallback(() => {
     if (!activeDiff) return;
@@ -1262,6 +1408,35 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
               Stop
             </button>
           )}
+
+          {lastAppliedBatch && (
+            <button
+              type="button"
+              onClick={handleUndoLastBatch}
+              title={`Undo last AI apply (${lastAppliedBatch.label})`}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">
+                Undo ({lastAppliedBatch.label})
+              </span>
+              <span className="lg:hidden">Undo</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleToggleLivePreview}
+            title="Toggle side-by-side Live Web Preview"
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              livePreviewOpen
+                ? "border-emerald-500/50 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/30"
+                : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Preview</span>
+          </button>
 
           <button
             type="button"
@@ -1457,45 +1632,69 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             </div>
           </div>
 
-          {/* Code Editor, Diff Preview Queue, or Architecture Diagram */}
-          <div className="relative min-h-0 flex-1">
-            {!hydrated ? (
-              <div className="flex h-full items-center justify-center bg-[#1e1e1e] text-xs text-zinc-500">
-                Restoring workspace…
-              </div>
-            ) : centerView === "diagram" ? (
-              <DiagramPanel
-                source={diagramSource}
-                onSourceChange={setDiagramSource}
-                vfs={vfs}
-                activeFile={activeFile}
-              />
-            ) : activeDiff ? (
-              <DiffPreview
-                path={activeDiff.path}
-                original={activeDiff.original}
-                modified={activeDiff.modified}
-                language={detectLanguage(activeDiff.path)}
-                isRunning={isRunning}
-                isNewFile={activeDiff.isNewFile}
-                fromErrorFix={activeDiff.fromErrorFix}
-                queueIndex={diffIndex}
-                queueTotal={diffQueue.length}
-                onPrev={() => setDiffIndex((idx) => Math.max(0, idx - 1))}
-                onNext={() =>
-                  setDiffIndex((idx) => Math.min(diffQueue.length - 1, idx + 1))
-                }
-                onAcceptApply={handleAcceptApplyDiff}
-                onAcceptAll={handleAcceptAllDiffs}
-                onAcceptApplyAndRerun={handleAcceptApplyAndRerun}
-                onReject={handleRejectDiff}
-              />
-            ) : activeFile ? (
-              <CodeEditor file={activeFile} onChange={handleEditorChange} />
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-2 bg-[#1e1e1e] px-6 text-center text-sm text-zinc-500">
-                <Code2 className="h-8 w-8 text-zinc-700" />
-                <p>Select or create a file in the Explorer to start editing.</p>
+          {/* Code Editor, Diff Preview Queue, or Architecture Diagram + Side-by-Side Live Preview */}
+          <div className="relative flex min-h-0 flex-1">
+            <div className="relative min-h-0 min-w-0 flex-1">
+              {!hydrated ? (
+                <div className="flex h-full items-center justify-center bg-[#1e1e1e] text-xs text-zinc-500">
+                  Restoring workspace…
+                </div>
+              ) : centerView === "diagram" ? (
+                <DiagramPanel
+                  source={diagramSource}
+                  onSourceChange={setDiagramSource}
+                  vfs={vfs}
+                  activeFile={activeFile}
+                />
+              ) : activeDiff ? (
+                <DiffPreview
+                  path={activeDiff.path}
+                  original={activeDiff.original}
+                  modified={activeDiff.modified}
+                  language={detectLanguage(activeDiff.path)}
+                  isRunning={isRunning}
+                  isNewFile={activeDiff.isNewFile}
+                  fromErrorFix={activeDiff.fromErrorFix}
+                  queueIndex={diffIndex}
+                  queueTotal={diffQueue.length}
+                  queueItems={diffQueue}
+                  onSelectIndex={setDiffIndex}
+                  onPrev={() => setDiffIndex((idx) => Math.max(0, idx - 1))}
+                  onNext={() =>
+                    setDiffIndex((idx) => Math.min(diffQueue.length - 1, idx + 1))
+                  }
+                  onAcceptApply={handleAcceptApplyDiff}
+                  onAcceptAll={handleAcceptAllDiffs}
+                  onAcceptSelected={handleAcceptSelectedDiffs}
+                  onAcceptApplyAndRerun={handleAcceptApplyAndRerun}
+                  onReject={handleRejectDiff}
+                  onRejectAll={handleRejectAllDiffs}
+                />
+              ) : activeFile ? (
+                <CodeEditor file={activeFile} onChange={handleEditorChange} />
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center gap-2 bg-[#1e1e1e] px-6 text-center text-sm text-zinc-500">
+                  <Code2 className="h-8 w-8 text-zinc-700" />
+                  <p>Select or create a file in the Explorer to start editing.</p>
+                </div>
+              )}
+            </div>
+
+            {livePreviewOpen && !activeDiff && centerView !== "diagram" && (
+              <div className="min-h-0 w-[45%] min-w-[320px] max-w-[680px] shrink-0">
+                <LivePreviewPane
+                  srcDoc={previewSrcDoc}
+                  previewUrl={previewUrl}
+                  sourcePath={previewSourcePath}
+                  htmlPaths={htmlPaths}
+                  autoRefresh={previewAutoRefresh}
+                  onToggleAutoRefresh={() =>
+                    setPreviewAutoRefresh((prev) => !prev)
+                  }
+                  onSelectEntry={handleSelectPreviewEntry}
+                  onRefresh={handleRefreshPreview}
+                  onClose={() => setLivePreviewOpen(false)}
+                />
               </div>
             )}
           </div>

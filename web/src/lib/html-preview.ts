@@ -1,5 +1,16 @@
 import { normalizePath, type VfsMap, type VfsPath } from "@/types/vfs";
 
+export const PREVIEW_CONSOLE_SOURCE = "codexity-preview-console";
+
+export type PreviewConsoleLevel = "log" | "info" | "warn" | "error" | "clear";
+
+export interface PreviewConsoleMessage {
+  source: typeof PREVIEW_CONSOLE_SOURCE;
+  level: PreviewConsoleLevel;
+  message: string;
+  timestamp: number;
+}
+
 function getDirName(path: VfsPath): string {
   const index = path.lastIndexOf("/");
   return index === -1 ? "" : path.slice(0, index);
@@ -7,16 +18,12 @@ function getDirName(path: VfsPath): string {
 
 function resolveRelativePath(baseDir: string, href: string): VfsPath | null {
   const cleaned = href.split(/[?#]/)[0]?.trim() ?? "";
-  if (
-    !cleaned ||
-    /^(?:https?:|data:|blob:|\/\/)/i.test(cleaned)
-  ) {
+  if (!cleaned || /^(?:https?:|data:|blob:|\/\/|#)/i.test(cleaned)) {
     return null;
   }
 
-  const candidate = baseDir && !cleaned.startsWith("/")
-    ? `${baseDir}/${cleaned}`
-    : cleaned;
+  const candidate =
+    baseDir && !cleaned.startsWith("/") ? `${baseDir}/${cleaned}` : cleaned;
   return normalizePath(candidate);
 }
 
@@ -28,10 +35,123 @@ function escapeInlineStyle(css: string): string {
   return css.replace(/<\/style/gi, "<\\/style");
 }
 
+function buildConsoleBridgeScript(): string {
+  const safeSource = JSON.stringify(PREVIEW_CONSOLE_SOURCE);
+  return `<script data-codexity-bridge="true">
+(function () {
+  var SOURCE = ${safeSource};
+
+  function formatArg(val, seen) {
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    if (typeof val === "string") return val;
+    if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") {
+      return String(val);
+    }
+    if (val instanceof Error) {
+      return val.stack || (val.name + ": " + val.message);
+    }
+    if (typeof val === "function") {
+      return "[Function " + (val.name || "anonymous") + "]";
+    }
+    if (typeof Node !== "undefined" && val instanceof Node) {
+      return "<" + (val.nodeName || "node").toLowerCase() + ">";
+    }
+    try {
+      seen = seen || new WeakSet();
+      return JSON.stringify(val, function (_k, v) {
+        if (typeof v === "object" && v !== null) {
+          if (seen.has(v)) return "[Circular]";
+          seen.add(v);
+        }
+        return v;
+      }, 2);
+    } catch (_err) {
+      return String(val);
+    }
+  }
+
+  function post(level, args) {
+    try {
+      var message = args.map(function (a) { return formatArg(a); }).join(" ");
+      window.parent.postMessage(
+        { source: SOURCE, level: level, message: message, timestamp: Date.now() },
+        "*"
+      );
+    } catch (_err) {}
+  }
+
+  ["log", "info", "warn", "error"].forEach(function (level) {
+    var original = console[level];
+    console[level] = function () {
+      var args = Array.prototype.slice.call(arguments);
+      post(level, args);
+      if (typeof original === "function") {
+        original.apply(console, args);
+      }
+    };
+  });
+
+  var originalClear = console.clear;
+  console.clear = function () {
+    post("clear", []);
+    if (typeof originalClear === "function") {
+      originalClear.apply(console);
+    }
+  };
+
+  window.addEventListener("error", function (event) {
+    var loc = event.lineno
+      ? " (line " + event.lineno + (event.colno ? ":" + event.colno : "") + ")"
+      : "";
+    var detail = event.error
+      ? formatArg(event.error)
+      : (event.message || "Script error") + loc;
+    post("error", [detail]);
+  });
+
+  window.addEventListener("unhandledrejection", function (event) {
+    post("error", ["Unhandled Promise Rejection:", event.reason]);
+  });
+})();
+</script>`;
+}
+
+/**
+ * Picks the best HTML entry point in the VFS for live preview:
+ * 1. Explicit preferred/active `.html` file
+ * 2. Sibling `index.html` in the active file's folder
+ * 3. Root `index.html`
+ * 4. First `.html`/`.htm` file alphabetically
+ */
+export function findPreviewHtmlEntry(
+  vfs: VfsMap,
+  preferredPath?: VfsPath | null
+): VfsPath | null {
+  if (preferredPath && vfs[preferredPath] && /\.html?$/i.test(preferredPath)) {
+    return preferredPath;
+  }
+
+  if (preferredPath) {
+    const dir = getDirName(preferredPath);
+    const siblingIndex = dir ? normalizePath(`${dir}/index.html`) : "index.html";
+    if (siblingIndex && vfs[siblingIndex]) return siblingIndex;
+  }
+
+  if (vfs["index.html"]) return "index.html";
+
+  const htmlPaths = Object.keys(vfs)
+    .filter((p) => /\.html?$/i.test(p))
+    .sort((a, b) => a.localeCompare(b));
+
+  return htmlPaths[0] ?? null;
+}
+
 /**
  * Builds a self-contained HTML srcDoc string by inlining matching or sibling
- * `.css` and `.js` files from the VFS. Intended strictly for rendering inside
- * `<iframe sandbox="allow-scripts" srcDoc={...} />` (no `allow-same-origin`).
+ * `.css` and `.js` files from the VFS, plus a sandbox-safe console/error bridge.
+ * Intended strictly for rendering inside `<iframe sandbox="allow-scripts" srcDoc={...} />`
+ * (no `allow-same-origin`).
  */
 export function buildHtmlPreview(htmlPath: VfsPath, vfs: VfsMap): string {
   const htmlFile = vfs[htmlPath];
@@ -112,6 +232,19 @@ export function buildHtmlPreview(htmlPath: VfsPath, vfs: VfsMap): string {
     } else {
       doc = `${doc}\n${scriptBlock}`;
     }
+  }
+
+  // Inject <base href="about:srcdoc"> and console bridge before user scripts run.
+  const headInjection = `<base href="about:srcdoc">\n${buildConsoleBridgeScript()}`;
+  if (/<head\b[^>]*>/i.test(doc)) {
+    doc = doc.replace(/<head\b[^>]*>/i, (match) => `${match}\n${headInjection}`);
+  } else if (/<html\b[^>]*>/i.test(doc)) {
+    doc = doc.replace(
+      /<html\b[^>]*>/i,
+      (match) => `${match}\n<head>\n${headInjection}\n</head>`
+    );
+  } else {
+    doc = `<!doctype html>\n<html>\n<head>\n${headInjection}\n</head>\n<body>\n${doc}\n</body>\n</html>`;
   }
 
   return doc;

@@ -23,6 +23,11 @@ export interface CodeBlock {
   code: string;
 }
 
+export interface LineDiffStats {
+  addedLines: number;
+  removedLines: number;
+}
+
 const LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
   ts: "typescript",
   tsx: "typescript",
@@ -75,6 +80,73 @@ function normalizeFenceLang(raw: string): string {
 }
 
 /**
+ * Computes exact line-level additions and removals between two strings
+ * using trimmed-prefix/suffix LCS with a fast fallback for huge files.
+ */
+export function computeLineDiffStats(
+  original: string,
+  modified: string
+): LineDiffStats {
+  if (original === modified) return { addedLines: 0, removedLines: 0 };
+  const a = original.length > 0 ? original.split(/\r?\n/) : [];
+  const b = modified.length > 0 ? modified.split(/\r?\n/) : [];
+
+  if (a.length === 0) return { addedLines: b.length, removedLines: 0 };
+  if (b.length === 0) return { addedLines: 0, removedLines: a.length };
+
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const sliceA = a.slice(start, endA + 1);
+  const sliceB = b.slice(start, endB + 1);
+
+  if (sliceA.length * sliceB.length > 250_000) {
+    const counts = new Map<string, number>();
+    for (const line of sliceA) counts.set(line, (counts.get(line) ?? 0) + 1);
+    let common = 0;
+    for (const line of sliceB) {
+      const c = counts.get(line) ?? 0;
+      if (c > 0) {
+        common++;
+        counts.set(line, c - 1);
+      }
+    }
+    return {
+      addedLines: sliceB.length - common,
+      removedLines: sliceA.length - common,
+    };
+  }
+
+  const m = sliceA.length;
+  const n = sliceB.length;
+  const dp = new Int32Array((m + 1) * (n + 1));
+  const stride = n + 1;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (sliceA[i - 1] === sliceB[j - 1]) {
+        dp[i * stride + j] = dp[(i - 1) * stride + (j - 1)] + 1;
+      } else {
+        const up = dp[(i - 1) * stride + j];
+        const left = dp[i * stride + (j - 1)];
+        dp[i * stride + j] = up > left ? up : left;
+      }
+    }
+  }
+
+  const lcs = dp[m * stride + n];
+  return {
+    addedLines: n - lcs,
+    removedLines: m - lcs,
+  };
+}
+
+/**
  * Pure path sanitizer matching ARCHITECTURE.md §2.2 rules so this module
  * stays free of path-alias imports and testable directly in Node.
  */
@@ -115,15 +187,55 @@ function sanitizeProposedPath(raw: string): string | null {
  *   file="src/App.jsx"
  *   path='utils.py'
  *   filename=index.html
+ *   title="styles.css"
+ *   or a bare filename token like `styles.css`
  */
 function extractPathFromMeta(meta: string): string | null {
   if (!meta) return null;
   const match =
-    /(?:^|\s)(?:file|path|filename)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'`]+))/i.exec(
+    /(?:^|\s)(?:file|filepath|path|filename|title)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'`]+))/i.exec(
       meta
     );
   const raw = match?.[1] ?? match?.[2] ?? match?.[3];
-  return raw ? sanitizeProposedPath(raw) : null;
+  if (raw) return sanitizeProposedPath(raw);
+
+  // Bare token with file extension (e.g. ```css styles.css)
+  for (const token of meta.split(/\s+/)) {
+    const cleaned = token.replace(/^["'`]+|["'`]+$/g, "");
+    if (cleaned.includes(".") && !cleaned.includes("=")) {
+      const sanitized = sanitizeProposedPath(cleaned);
+      if (sanitized) return sanitized;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts an explicit first-line filepath header comment if present, e.g.:
+ *   // filepath: src/app.js
+ *   # file: main.py
+ *   /* path: styles.css *\/
+ *   <!-- filename: index.html -->
+ */
+function extractFirstLinePath(
+  code: string
+): { path: string | null; stripped: string } {
+  const lines = code.split(/\r?\n/);
+  const first = lines[0]?.trim() ?? "";
+  const match =
+    first.match(/^(?:\/\/|#|--)\s*(?:file(?:path|name)?|path)\s*:\s*(.+)$/i) ||
+    first.match(/^\/\*\s*(?:file(?:path|name)?|path)\s*:\s*(.+?)\s*\*\/$/i) ||
+    first.match(/^<!--\s*(?:file(?:path|name)?|path)\s*:\s*(.+?)\s*-->$/i);
+
+  if (!match) return { path: null, stripped: code };
+  const candidate = match[1].trim().replace(/^["'`]+|["'`]+$/g, "");
+  // Require a dot or slash so prose comments like "// path: shortest route" never match
+  if (!candidate.includes(".") && !candidate.includes("/")) {
+    return { path: null, stripped: code };
+  }
+  const safe = sanitizeProposedPath(candidate);
+  if (!safe) return { path: null, stripped: code };
+  return { path: safe, stripped: lines.slice(1).join("\n") };
 }
 
 /**
@@ -153,9 +265,15 @@ function extractXmlProposedFiles(answer: string): ProposedFileChange[] {
     const rawPath = match[1] ?? match[2] ?? "";
     const path = sanitizeProposedPath(rawPath);
     if (!path) continue;
+    let body = match[3].replace(/\r?\n$/, "");
+    // Unwrap accidental fenced block inside <codexity_file> from smaller models
+    const innerFence = body.match(/^```[a-zA-Z0-9_+#.-]*[^\r\n]*\r?\n([\s\S]*?)\r?\n```$/);
+    if (innerFence) {
+      body = innerFence[1];
+    }
     files.push({
       path,
-      content: match[3].replace(/\r?\n$/, ""),
+      content: body,
     });
   }
 
@@ -215,17 +333,29 @@ export function parseAiResponse(
           .code.trim() || null
       : null;
 
-  // Extract multi-file proposals from fenced blocks with file/path metadata
-  // and from <codexity_file path="...">...</codexity_file> tags.
+  // Extract multi-file proposals from fenced blocks with file/path metadata,
+  // first-line filepath comments, and <codexity_file path="..."> tags.
   const proposedMap = new Map<string, ProposedFileChange>();
 
   for (const block of blocks) {
-    const path = extractPathFromMeta(block.meta);
-    if (!path) continue;
     const normalizedLang = normalizeFenceLang(block.language);
+    if (normalizedLang === "mermaid") continue;
+
+    let path = extractPathFromMeta(block.meta);
+    let code = block.code;
+
+    if (!path) {
+      const fromComment = extractFirstLinePath(block.code);
+      if (fromComment.path) {
+        path = fromComment.path;
+        code = fromComment.stripped;
+      }
+    }
+
+    if (!path) continue;
     proposedMap.set(path, {
       path,
-      content: block.code,
+      content: code,
       ...(normalizedLang && normalizedLang !== "plaintext"
         ? { language: normalizedLang }
         : {}),
