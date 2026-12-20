@@ -1,0 +1,239 @@
+[
+  {
+    "model": "qwen2.5-coder:1.5b",
+    "pass_at_1": "8/10 (80%)",
+    "solve": "5/5",
+    "debug_fix": "3/5",
+    "avg_latency_s": 2.1,
+    "details": [
+      {
+        "id": "trap_rain_water",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 4.7,
+        "detail": "PASS"
+      },
+      {
+        "id": "group_anagrams",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.04,
+        "detail": "PASS"
+      },
+      {
+        "id": "longest_consecutive",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.88,
+        "detail": "PASS"
+      },
+      {
+        "id": "product_except_self",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.18,
+        "detail": "PASS"
+      },
+      {
+        "id": "min_meeting_rooms",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.56,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_is_palindrome",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 1.2,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_spiral_order",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 1.81,
+        "detail": "AssertionError"
+      },
+      {
+        "id": "debug_coin_change",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 0.87,
+        "detail": "AssertionError"
+      },
+      {
+        "id": "debug_rotated_min",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 1.01,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_lru_cache",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 1.73,
+        "detail": "PASS"
+      }
+    ]
+  },
+  {
+    "model": "codexity-coder",
+    "pass_at_1": "4/10 (40%)",
+    "solve": "1/5",
+    "debug_fix": "3/5",
+    "avg_latency_s": 3.43,
+    "details": [
+      {
+        "id": "trap_rain_water",
+        "kind": "solve",
+        "passed": false,
+        "latency_s": 1.07,
+        "detail": "No ```python block found"
+      },
+      {
+        "id": "group_anagrams",
+        "kind": "solve",
+        "passed": false,
+        "latency_s": 3.21,
+        "detail": "AssertionError: Failed on ['a']: got [['a']], expected ['a']"
+      },
+      {
+        "id": "longest_consecutive",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 3.09,
+        "detail": "PASS"
+      },
+      {
+        "id": "product_except_self",
+        "kind": "solve",
+        "passed": false,
+        "latency_s": 3.14,
+        "detail": "AssertionError: Test case 1 failed"
+      },
+      {
+        "id": "min_meeting_rooms",
+        "kind": "solve",
+        "passed": false,
+        "latency_s": 4.43,
+        "detail": "AssertionError"
+      },
+      {
+        "id": "debug_is_palindrome",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 3.29,
+        "detail": "AssertionError: Failed on A man, a plan, a canal: Panama: expected True, got Fal"
+      },
+      {
+        "id": "debug_spiral_order",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 3.55,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_coin_change",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 4.24,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_rotated_min",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 4.04,
+        "detail": "AssertionError: Test case 1 failed"
+      },
+      {
+        "id": "debug_lru_cache",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 4.26,
+        "detail": "PASS"
+      }
+    ]
+  },
+  {
+    "model": "codexity-coder:v2",
+    "pass_at_1": "7/10 (70%)",
+    "solve": "4/5",
+    "debug_fix": "3/5",
+    "avg_latency_s": 2.94,
+    "details": [
+      {
+        "id": "trap_rain_water",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 6.15,
+        "detail": "PASS"
+      },
+      {
+        "id": "group_anagrams",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.84,
+        "detail": "PASS"
+      },
+      {
+        "id": "longest_consecutive",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 2.79,
+        "detail": "PASS"
+      },
+      {
+        "id": "product_except_self",
+        "kind": "solve",
+        "passed": true,
+        "latency_s": 3.91,
+        "detail": "PASS"
+      },
+      {
+        "id": "min_meeting_rooms",
+        "kind": "solve",
+        "passed": false,
+        "latency_s": 3.67,
+        "detail": "IndexError: list index out of range"
+      },
+      {
+        "id": "debug_is_palindrome",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 1.07,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_spiral_order",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 2.75,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_coin_change",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 2.01,
+        "detail": "AssertionError"
+      },
+      {
+        "id": "debug_rotated_min",
+        "kind": "debug_fix",
+        "passed": true,
+        "latency_s": 1.31,
+        "detail": "PASS"
+      },
+      {
+        "id": "debug_lru_cache",
+        "kind": "debug_fix",
+        "passed": false,
+        "latency_s": 2.87,
+        "detail": "AssertionError"
+      }
+    ]
+  }
+]

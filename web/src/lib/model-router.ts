@@ -111,6 +111,12 @@ export const ALLOWED_PROVIDERS: ReadonlySet<string> = new Set<ModelProviderId>([
   "openrouter",
 ]);
 
+export const OLLAMA_MODELS = [
+  "codexity-coder",
+  "qwen2.5-coder:1.5b",
+  "qwen3:8b",
+] as const;
+
 export const GROQ_MODELS = [
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b",
@@ -177,7 +183,7 @@ export function getProviderDirectory(): ProvidersResponse {
     isVercel,
     defaultProvider: getDefaultProvider(),
     modelsByProvider: {
-      ollama: [getDefaultModel("ollama")],
+      ollama: Array.from(new Set([getDefaultModel("ollama"), ...OLLAMA_MODELS])),
       groq: [...GROQ_MODELS],
       openrouter: [...OPENROUTER_MODELS],
     },
