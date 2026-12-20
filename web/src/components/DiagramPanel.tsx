@@ -1,5 +1,7 @@
 "use client";
 
+import { getActiveAiRequestConfig } from "@/lib/byok";
+
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -118,11 +120,14 @@ export function DiagramPanel({
           content: file.content,
         }));
 
+        const aiCfg = getActiveAiRequestConfig();
         const response = await fetch("/api/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: aiCfg.headers,
           body: JSON.stringify({
             mode: "diagram",
+            provider: aiCfg.provider,
+            model: aiCfg.model,
             stream: false,
             messages: [{ role: "user", content: userPrompt }],
             activeFile: activeFile

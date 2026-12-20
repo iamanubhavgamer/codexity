@@ -28,6 +28,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { parseAiResponse, type ProposedFileChange } from "@/lib/ai-response";
+import { buildByokHeaders, type CodexityAiSettings } from "@/lib/byok";
+import type { ProvidersResponse } from "@/lib/model-router";
 import type { RunResponse } from "@/lib/compilers";
 import type { VfsFile, VfsMap } from "@/types/vfs";
 
@@ -104,6 +106,10 @@ interface AiAssistantPanelProps {
   fixAttemptCount: number;
   fixRequest: FixRequest | null;
   onRequestFixError: () => void;
+  aiSettings?: CodexityAiSettings;
+  providersInfo?: ProvidersResponse | null;
+  onUpdateAiSettings?: (next: CodexityAiSettings) => void;
+  onOpenSettings?: () => void;
 }
 
 type ContentSegment =
@@ -147,6 +153,9 @@ export function AiAssistantPanel({
   fixAttemptCount,
   fixRequest,
   onRequestFixError,
+  aiSettings,
+  providersInfo,
+  onUpdateAiSettings,
 }: AiAssistantPanelProps) {
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [prompt, setPrompt] = useState("");
@@ -169,8 +178,26 @@ export function AiAssistantPanel({
   const messagesRef = useRef<UiChatMessage[]>([]);
   const lastFixIdRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const effectiveProvider: ProviderId = aiSettings?.provider ?? selectedProvider;
+  const effectiveModel: string = aiSettings?.model || activeModel;
+
   const activeFileRef = useRef<VfsFile | null>(activeFile);
   const vfsRef = useRef<VfsMap>(vfs);
+  const aiConfigRef = useRef({
+    provider: effectiveProvider,
+    model: effectiveModel,
+    groqApiKey: aiSettings?.groqApiKey ?? "",
+    openrouterApiKey: aiSettings?.openrouterApiKey ?? "",
+  });
+
+  useEffect(() => {
+    aiConfigRef.current = {
+      provider: effectiveProvider,
+      model: effectiveModel,
+      groqApiKey: aiSettings?.groqApiKey ?? "",
+      openrouterApiKey: aiSettings?.openrouterApiKey ?? "",
+    };
+  }, [effectiveProvider, effectiveModel, aiSettings]);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -225,8 +252,15 @@ export function AiAssistantPanel({
   }, [messages, open]);
 
   const availableProviders = useMemo(
-    () => providers.filter((p) => p.available),
-    [providers]
+    () =>
+      providers.filter(
+        (p) =>
+          p.available ||
+          (p.id === "groq" && Boolean(aiSettings?.groqApiKey?.trim())) ||
+          (p.id === "openrouter" &&
+            Boolean(aiSettings?.openrouterApiKey?.trim()))
+      ),
+    [providers, aiSettings]
   );
 
   const hasRunError =
@@ -312,12 +346,15 @@ export function AiAssistantPanel({
       try {
         const response = await fetch("/api/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...buildByokHeaders(aiConfigRef.current),
+          },
           signal: controller.signal,
           body: JSON.stringify({
             messages: historyPayload,
-            provider: selectedProvider,
-            model: activeModel,
+            provider: aiConfigRef.current.provider,
+            model: aiConfigRef.current.model,
             mode: effectiveMode,
             stream: true,
             activeFile: fileForRequest
@@ -538,7 +575,18 @@ export function AiAssistantPanel({
   const handleProviderChange = (nextId: ProviderId) => {
     setSelectedProvider(nextId);
     const meta = providers.find((p) => p.id === nextId);
-    if (meta) setActiveModel(meta.defaultModel);
+    const nextModel =
+      providersInfo?.modelsByProvider[nextId]?.[0] ??
+      meta?.defaultModel ??
+      activeModel;
+    setActiveModel(nextModel);
+    if (onUpdateAiSettings && aiSettings) {
+      onUpdateAiSettings({
+        ...aiSettings,
+        provider: nextId,
+        model: nextModel,
+      });
+    }
   };
 
   const handleCopyCode = async (key: string, code: string) => {
@@ -637,7 +685,7 @@ export function AiAssistantPanel({
 
           {availableProviders.length > 1 && (
             <select
-              value={selectedProvider}
+              value={effectiveProvider}
               onChange={(event) =>
                 handleProviderChange(event.target.value as ProviderId)
               }
@@ -657,7 +705,7 @@ export function AiAssistantPanel({
         <span className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
           <span className="truncate">
-            {selectedProvider} · {activeModel}
+            {effectiveProvider} · {effectiveModel}
           </span>
         </span>
       </div>

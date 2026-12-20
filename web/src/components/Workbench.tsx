@@ -24,6 +24,7 @@ import {
   Sparkles,
   Square,
   Wrench,
+  Settings,
   X,
 } from "lucide-react";
 import {
@@ -34,6 +35,14 @@ import {
 import { ConsolePanel, type ConsoleTab } from "@/components/ConsolePanel";
 import { FileExplorer } from "@/components/FileExplorer";
 import { JudgePanel } from "@/components/JudgePanel";
+import { SettingsModal } from "@/components/SettingsModal";
+import {
+  EMPTY_AI_SETTINGS,
+  loadAiSettings,
+  saveAiSettings,
+  type CodexityAiSettings,
+} from "@/lib/byok";
+import type { ProvidersResponse } from "@/lib/model-router";
 import type { ProposedFileChange } from "@/lib/ai-response";
 import {
   RUN_LIMITS,
@@ -216,7 +225,57 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
     null
   );
   const [aiOpen, setAiOpen] = useState(true);
-  const [centerView, setCenterView] = useState<CenterView>("code");
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [providersInfo, setProvidersInfo] = useState<ProvidersResponse | null>(
+    null
+  );
+  const [aiSettings, setAiSettings] =
+    useState<CodexityAiSettings>(EMPTY_AI_SETTINGS);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/providers")
+      .then((res) => (res.ok ? (res.json() as Promise<ProvidersResponse>) : null))
+      .then((info) => {
+        if (cancelled || !info) return;
+        setProvidersInfo(info);
+        const saved = loadAiSettings();
+        const savedProvider =
+          saved?.provider && !(info.isVercel && saved.provider === "ollama")
+            ? saved.provider
+            : info.defaultProvider;
+        const modelsForProvider = info.modelsByProvider[savedProvider] ?? [];
+        const savedModel =
+          saved?.model &&
+          (modelsForProvider.length === 0 ||
+            modelsForProvider.includes(saved.model))
+            ? saved.model
+            : modelsForProvider[0] ?? EMPTY_AI_SETTINGS.model;
+
+        setAiSettings({
+          provider: savedProvider,
+          model: savedModel,
+          groqApiKey: saved?.groqApiKey ?? "",
+          openrouterApiKey: saved?.openrouterApiKey ?? "",
+        });
+      })
+      .catch(() => {
+        const saved = loadAiSettings();
+        if (!cancelled && saved) {
+          setAiSettings((prev) => ({ ...prev, ...saved }));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSaveAiSettings = useCallback((next: CodexityAiSettings) => {
+    setAiSettings(next);
+    saveAiSettings(next);
+  }, []);  const [centerView, setCenterView] = useState<CenterView>("code");
   const [diagramSource, setDiagramSource] = useState("");
   const [diffQueue, setDiffQueue] = useState<PendingDiffItem[]>([]);
   const [diffIndex, setDiffIndex] = useState(0);
@@ -1280,6 +1339,16 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
 
           <button
             type="button"
+            onClick={() => setSettingsOpen(true)}
+            title="AI Model & Keys Settings"
+            aria-label="Open AI Model and Keys Settings"
+            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setAiOpen((prev) => !prev)}
             aria-pressed={aiOpen}
             title="Toggle AI Assistant"
@@ -1488,9 +1557,21 @@ export function Workbench({ assistantSlot, fixErrorSlot }: WorkbenchProps = {}) 
             fixAttemptCount={fixAttemptCount}
             fixRequest={fixRequest}
             onRequestFixError={handleRequestFixError}
+            aiSettings={aiSettings}
+            providersInfo={providersInfo}
+            onUpdateAiSettings={handleSaveAiSettings}
+            onOpenSettings={() => setSettingsOpen(true)}
           />
         )}
       </div>
+
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        providersInfo={providersInfo}
+        settings={aiSettings}
+        onSave={handleSaveAiSettings}
+      />
     </div>
   );
 }

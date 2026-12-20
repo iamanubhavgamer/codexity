@@ -8,7 +8,7 @@ import {
   type TestCaseResult,
 } from "@/types/judge";
 
-export const maxDuration = 45;
+export const maxDuration = 60;
 
 const ONLINECOMPILER_TESTS_URL = "https://api.onlinecompiler.io/api/run-tests/";
 const MAX_TESTS = 50;
@@ -133,9 +133,25 @@ export async function POST(request: Request) {
     );
   }
 
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return NextResponse.json(
+      { error: "Unable to read request body." },
+      { status: 400 }
+    );
+  }
+  if (new TextEncoder().encode(rawText).byteLength > 256 * 1024) {
+    return NextResponse.json(
+      { error: "Judge request payload exceeds 256 KB limit." },
+      { status: 413 }
+    );
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(rawText);
   } catch {
     return NextResponse.json(
       { error: "Invalid JSON request body." },
@@ -250,8 +266,12 @@ export async function POST(request: Request) {
           : typeof rawData.message === "string"
             ? rawData.message
             : `Judge service returned HTTP ${upstreamResponse.status}.`;
+    const finalMessage =
+      upstreamResponse.status === 429
+        ? "Cloud compiler free-tier rate limit reached (HTTP 429). Wait a few seconds and retry, or switch Python runs to Browser · Pyodide mode."
+        : message;
     return NextResponse.json(
-      { error: message },
+      { error: finalMessage },
       { status: upstreamResponse.status === 429 ? 429 : 502 }
     );
   }

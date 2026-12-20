@@ -52,9 +52,25 @@ export async function POST(request: Request) {
     );
   }
 
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return NextResponse.json(
+      { error: "Unable to read request body." },
+      { status: 400 }
+    );
+  }
+  if (byteLength(rawText) > 1536 * 1024) {
+    return NextResponse.json(
+      { error: "Execution request payload exceeds 1.5 MB limit." },
+      { status: 413 }
+    );
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(rawText);
   } catch {
     return NextResponse.json(
       { error: "Invalid JSON request body." },
@@ -228,7 +244,11 @@ export async function POST(request: Request) {
             ? rawData.message
             : `Compiler service returned HTTP ${upstreamResponse.status}.`;
     const status = upstreamResponse.status === 429 ? 429 : 502;
-    return NextResponse.json({ error: upstreamMessage }, { status });
+    const finalError =
+      status === 429
+        ? "Cloud compiler free-tier rate limit reached (HTTP 429). Wait a moment and retry, or use Browser · Pyodide mode for Python."
+        : upstreamMessage;
+    return NextResponse.json({ error: finalError }, { status });
   }
 
   const exitCode = toNullableNumber(rawData.exit_code);

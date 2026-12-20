@@ -1,5 +1,7 @@
 "use client";
 
+import { getActiveAiRequestConfig } from "@/lib/byok";
+
 import { useCallback, useState } from "react";
 import {
   AlertTriangle,
@@ -236,11 +238,14 @@ export function JudgePanel({
         ? `Generate 5-8 edge-case test cases for this problem and code:\n${problemNote.trim()}`
         : `Generate 5-8 high-value edge-case test cases (basic, minimum bounds, zero/negative, duplicates, 64-bit overflow/large boundary) matching the stdin/stdout format of \`${activeFile.path}\`.`;
 
+      const aiCfg = getActiveAiRequestConfig();
       const response = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: aiCfg.headers,
         body: JSON.stringify({
           mode: "generate-tests",
+          provider: aiCfg.provider,
+          model: aiCfg.model,
           stream: false,
           messages: [{ role: "user", content: prompt }],
           activeFile: {

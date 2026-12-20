@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Codexity — Browser IDE",
-  description: "Dark-mode, browser-first multi-file IDE powered by Monaco Editor.",
+  title: "Codexity — AI Cloud IDE & DSA Judge",
+  description:
+    "Multi-file AI coding IDE with 46-language cloud execution, in-browser Pyodide & WebContainers, Mermaid architecture diagrams, and competitive programming DSA judge.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
